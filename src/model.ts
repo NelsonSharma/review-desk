@@ -6,10 +6,22 @@ export const claimStatuses = ["Draft", "Needs evidence", "Ready to cite"] as con
 export const userRoles = ["viewer", "commenter", "editor"] as const;
 export type UserRole = typeof userRoles[number] | "admin";
 export type CommentKind = "paper" | "claim" | "draft";
-export type DraftKey = "related" | "contribution";
+
+export const writingTitleLimit = 160;
+export const writingContentLimit = 120000;
 
 const id = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/)
   .refine(value => !Object.hasOwn(Object.prototype, value) && value !== "prototype", "Use a valid record ID.");
+export const writingDocumentSchema = z.object({
+  title: z.string().trim().min(1, "Enter a title.").max(writingTitleLimit),
+  content: z.string().max(writingContentLimit),
+});
+const exportedDocuments = z.array(writingDocumentSchema.extend({ id: id.optional() })).refine(documents => {
+  const ids = documents.flatMap(document => document.id ? [document.id] : []);
+  return new Set(ids).size === ids.length;
+}, "Each writing file must have a unique ID.");
+const writingExportSchema = z.object({ drafts: exportedDocuments, notes: exportedDocuments });
+type WritingExport = z.infer<typeof writingExportSchema>;
 const note = z.string().max(12000);
 const bibKey = /^[\w:.+/-]{1,100}$/;
 const safeUrl = z.string().max(2000).refine(value => {
@@ -50,7 +62,7 @@ export const paperSchema = z.object({
 });
 
 export const profileSchema = z.object({
-  name: z.string().trim().min(1, "Enter an approach name.").max(130), source: note, values,
+  name: z.string().trim().min(1, "Enter a proposal name.").max(130), source: note, values,
 });
 
 export const claimSchema = z.object({
@@ -65,7 +77,6 @@ export const reviewSchema = z.object({
   fields: z.array(fieldSchema).max(100),
   papers: z.array(paperSchema).max(2000),
   profile: profileSchema, claims: z.array(claimSchema).max(300),
-  drafts: z.object({ related: z.string().max(120000), contribution: z.string().max(120000) }),
 }).superRefine((review, ctx) => {
   const fail = (message: string) => ctx.addIssue({ code: "custom", message });
   const unique = (items: string[]) => new Set(items.map(labelKey)).size === items.length;
@@ -131,15 +142,14 @@ export const defaultFields: Field[] = [
   { id: "assumptions", label: "Assumptions", description: "What constraints or assumptions shape the work?", paper: true, profile: true },
   { id: "evaluation", label: "Evaluation setup", description: "Record data, metrics, baselines, study design, or other evaluation details.", paper: true, profile: true },
   { id: "relevance", label: "Relation to my work", description: "Which part of your work does this paper inform?", paper: true, profile: false },
-  { id: "difference", label: "Difference from my approach", description: "Describe differences you can substantiate.", paper: true, profile: false },
+  { id: "difference", label: "Difference from the proposal", description: "Describe differences you can substantiate.", paper: true, profile: false },
   { id: "notes", label: "Review notes", description: "Keep page numbers, unresolved questions, or follow-up checks.", paper: true, profile: false },
 ];
 
 export function blankReview(): Review {
   return {
     relations: defaultRelations.map(item => ({ ...item })), fields: defaultFields.map(item => ({ ...item })),
-    tags: [], papers: [], claims: [], profile: { name: "My approach", source: "", values: {} },
-    drafts: { related: "\\section{Related Work}\n\n", contribution: "\\section{Contribution Positioning}\n\n" },
+    tags: [], papers: [], claims: [], profile: { name: "Proposal", source: "", values: {} },
   };
 }
 
@@ -208,8 +218,8 @@ export function bibliography(papers: Paper[]) {
   }).join("\n");
 }
 
-export function exportReview(info: ReviewInfo, review: Review) {
-  return { format: "literature-desk", version: 1, title: info.title, description: info.description, review };
+export function exportReview(info: ReviewInfo, review: Review, writing?: WritingExport) {
+  return { format: "literature-desk", version: 1, title: info.title, description: info.description, review, ...(writing && { writing }) };
 }
 
 export function parseImport(input: unknown, title: string) {
@@ -217,10 +227,15 @@ export function parseImport(input: unknown, title: string) {
   const data = input as Record<string, unknown>;
   if (data.format === "literature-desk") {
     if (data.version !== 1) throw new Error("This export needs a different version of Review Desk.");
-    return { info: reviewInfoSchema.parse({ title: title || data.title, description: data.description }), review: reviewSchema.parse(data.review) };
+    const writing = writingExportSchema.optional().parse(data.writing);
+    return {
+      info: reviewInfoSchema.parse({ title: title || data.title, description: data.description }),
+      review: reviewSchema.parse(data.review),
+      ...(writing && { writing }),
+    };
   }
-  if (!Array.isArray(data.papers) || !Array.isArray(data.claims) || !data.profile || !data.drafts) {
-    throw new Error("This file is missing the paper, profile, claim, or draft records.");
+  if (!Array.isArray(data.papers) || !Array.isArray(data.claims) || !data.profile) {
+    throw new Error("This file is missing the paper, profile, or claim records.");
   }
   const seed = blankReview();
   const copyFields = (model: Record<string, unknown>, fields: Field[]) => Object.fromEntries(
@@ -232,7 +247,6 @@ export function parseImport(input: unknown, title: string) {
     papers: data.papers.map(paper => ({ ...paper, values: copyFields(paper || {}, seed.fields.filter(field => field.paper)) })),
     profile: { ...(data.profile as object), values: copyFields(data.profile as Record<string, unknown>, seed.fields.filter(field => field.profile)) },
     claims: data.claims.map(claim => ({ ...claim, category: "" })),
-    drafts: data.drafts,
   });
   return { info: reviewInfoSchema.parse({ title: title || "Imported literature review", description: "" }), review };
 }

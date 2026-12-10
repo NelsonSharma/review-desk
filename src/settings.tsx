@@ -1,16 +1,16 @@
 import { useState, type FormEvent } from "react";
 import { ArrowDown, ArrowUp, Plus, Settings2, Tag, Trash2 } from "lucide-react";
-import { ErrorNotice, Field, Modal } from "./review-ui";
+import { EditorPage, ErrorNotice, Field, useReportDirty } from "./review-ui";
 import { colors, labelKey, newId, type Field as ReviewField, type Relation, type Review, type ReviewInfo } from "./model";
 
 type Catalog = Pick<Review, "fields" | "tags" | "relations">;
-const tabs = ["Fields", "Relations", "Tags"] as const;
+export const settingsSections = ["Fields", "Relations", "Tags"] as const;
 
-export function Settings({ review, info, section, onInfo, onSave, onClose }: {
-  review: Review; info: ReviewInfo; section?: typeof tabs[number]; onInfo: (info: ReviewInfo) => Promise<string>;
-  onSave: (next: Review) => Promise<string>; onClose: () => void;
+export function Settings({ review, info, section, backLabel, onInfo, onSave, onClose, onSaved, onDirty }: {
+  review: Review; info: ReviewInfo; section?: typeof settingsSections[number]; backLabel: string; onInfo: (info: ReviewInfo) => Promise<string>;
+  onSave: (next: Review) => Promise<string>; onClose: () => void; onSaved: () => void; onDirty: (dirty: boolean) => void;
 }) {
-  const [tab, setTab] = useState<typeof tabs[number] | "Review">(section ?? "Review");
+  const [tab, setTab] = useState<typeof settingsSections[number] | "Review">(section ?? "Review");
   const [metadata, setMetadata] = useState({ title: info.title, description: info.description });
   const [catalog, setCatalog] = useState<Catalog>({ fields: review.fields, tags: review.tags, relations: review.relations });
   const [tagRenames, setTagRenames] = useState<Record<string, string>>({});
@@ -18,6 +18,10 @@ export function Settings({ review, info, section, onInfo, onSave, onClose }: {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<{ id: string; text: string; perform: () => void }>();
+  const metadataDirty = metadata.title !== info.title || metadata.description !== info.description;
+  const catalogDirty = JSON.stringify(catalog) !== JSON.stringify({ fields: review.fields, tags: review.tags, relations: review.relations })
+    || catalog.tags.some(tag => tagRenames[tag] !== undefined && tagRenames[tag] !== tag) || Boolean(newTag.trim());
+  useReportDirty(metadataDirty || catalogDirty, onDirty);
 
   function changeField(id: string, patch: Partial<ReviewField>) {
     setCatalog(current => ({ ...current, fields: current.fields.map(field => field.id === id ? { ...field, ...patch } : field) }));
@@ -48,19 +52,28 @@ export function Settings({ review, info, section, onInfo, onSave, onClose }: {
     event.preventDefault();
     setBusy(true);
     setError("");
-    if (tab === "Review") {
-      const result = await onInfo(metadata);
-      if (!result) onClose(); else setError(result);
+    try {
+      if (catalogDirty) {
+        const result = await saveCatalog();
+        if (result) { setError(result); return; }
+      }
+      if (metadataDirty) {
+        const result = await onInfo(metadata);
+        if (result) { setError(result); return; }
+      }
+      onSaved();
+    } finally {
       setBusy(false);
-      return;
     }
+  }
+
+  async function saveCatalog() {
     const nextFields = catalog.fields.map(field => ({ ...field, label: field.label.trim() }));
     const nextRelations = catalog.relations.map(relation => ({ ...relation, label: relation.label.trim() }));
     const tags = catalog.tags.map(name => (tagRenames[name] ?? name).trim());
+    if (newTag.trim()) tags.push(newTag.trim());
     if (tags.some(tag => !tag) || new Set(tags.map(labelKey)).size !== tags.length) {
-      setError("Use a different, nonempty name for each tag.");
-      setBusy(false);
-      return;
+      return "Use a different, nonempty name for each tag.";
     }
     const paperFieldIds = new Set(nextFields.filter(item => item.paper).map(item => item.id));
     const profileFieldIds = new Set(nextFields.filter(item => item.profile).map(item => item.id));
@@ -73,16 +86,20 @@ export function Settings({ review, info, section, onInfo, onSave, onClose }: {
       profile: { ...review.profile, values: clearRemoved(review.profile.values, profileFieldIds) },
     };
     const result = await onSave(next);
-    if (!result) onClose(); else setError(result);
-    setBusy(false);
+    if (!result) {
+      setCatalog({ fields: nextFields, relations: nextRelations, tags });
+      setTagRenames({});
+      setNewTag("");
+    }
+    return result;
   }
 
-  return <Modal title="Review settings" subtitle="Customize the vocabulary and fields for this review." drawer onClose={() => { if (!busy) onClose(); }}>
+  return <EditorPage title="Review settings" subtitle="Customize the vocabulary and fields for this review." backLabel={backLabel} busy={busy} dirty={metadataDirty || catalogDirty} onClose={onClose}>
     <div className="draft-tabs settings-tabs" aria-label="Settings section">
-      {(["Review", ...tabs] as const).map(item => <button type="button" key={item} aria-pressed={tab === item} onClick={() => { setTab(item); setConfirm(undefined); setError(""); }}>{item}</button>)}
+      {(["Review", ...settingsSections] as const).map(item => <button type="button" key={item} disabled={busy} aria-pressed={tab === item} onClick={() => { setTab(item); setConfirm(undefined); setError(""); }}>{item}</button>)}
     </div>
-    <form className="dialog-form" onSubmit={save}>
-      <div className="dialog-scroll form-content settings-content">
+    <form className="card" onSubmit={save}>
+      <fieldset className="paper-editor-fields form-content settings-content" disabled={busy}>
         {tab === "Review" && <div className="form-grid">
           <Field label="Review title" wide><input required maxLength={120} value={metadata.title} onChange={event => setMetadata({ ...metadata, title: event.target.value })} /></Field>
           <Field label="Description" wide><textarea rows={4} maxLength={500} value={metadata.description} onChange={event => setMetadata({ ...metadata, description: event.target.value })} /></Field>
@@ -134,12 +151,12 @@ export function Settings({ review, info, section, onInfo, onSave, onClose }: {
           <div className="inline-field"><Field label="New tag"><input maxLength={50} value={newTag} onChange={event => setNewTag(event.target.value)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); addTag(); } }} /></Field>
             <button className="button secondary compact" type="button" disabled={!newTag.trim()} onClick={addTag}><Plus size={16} /> Add tag</button></div>
         </>}
-      </div>
-      <footer className="dialog-footer"><ErrorNotice message={error} /><button className="button secondary" type="button" disabled={busy} onClick={onClose}>Cancel</button>
-        <button className="button primary" type="submit" disabled={busy || Boolean(confirm)}>{busy ? "Saving…" : tab === "Review" ? "Save review details" : "Save settings"}</button>
+      </fieldset>
+      <footer className="form-actions paper-editor-footer"><ErrorNotice message={error} /><button className="button secondary" type="button" disabled={busy} onClick={onClose}>Cancel</button>
+        <button className="button primary" type="submit" disabled={busy || Boolean(confirm)}>{busy ? "Saving…" : "Save settings"}</button>
       </footer>
     </form>
-  </Modal>;
+  </EditorPage>;
 }
 
 function Removal({ prompt, undo, remove }: { prompt: string; undo: () => void; remove: () => void }) {

@@ -1,5 +1,5 @@
 import { cloneElement, useEffect, useId, useRef, useState, type FormEvent, type ReactElement, type ReactNode } from "react";
-import { ArrowUpRight, Check, Columns3, FileText, Link2, Palette, Pencil, Plus, Trash2, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, Check, Columns3, FileText, Palette, Pencil, Plus, Trash2, X } from "lucide-react";
 import { citationKey, labelKey, newId, profileSchema, evidenceRoles, claimSchema, claimStatuses, type Claim, type Field as ReviewField, type Paper, type Profile, type Relation } from "./model";
 import { doiUrl } from "./metadata";
 
@@ -12,27 +12,25 @@ export function Tags({ tags, limit = tags.length }: { tags: string[]; limit?: nu
   return tags.length ? <span className="tag-list">{tags.slice(0, limit).map(tag => <span className="tag" key={tag}>{tag}</span>)}{tags.length > limit && <span className="tag-more" title={tags.slice(limit).join(", ")}>+{tags.length - limit}</span>}</span> : <span className="empty-value">—</span>;
 }
 
-export function Modal({ title, subtitle, drawer, onClose, children }: {
-  title: string; subtitle?: string; drawer?: boolean; onClose: () => void; children: ReactNode;
+export function EditorPage({ title, subtitle, backLabel, busy, dirty, onClose, children }: {
+  title: string; subtitle?: string; backLabel: string; busy?: boolean; dirty?: boolean; onClose: () => void; children: ReactNode;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
   const titleId = useId();
-  useEffect(() => {
-    const node = dialog.current;
-    node?.showModal();
-    return () => { node?.close(); };
-  }, []);
-  return <dialog ref={dialog} className={drawer ? "dialog drawer" : "dialog"} aria-labelledby={titleId}
-    onCancel={event => { event.preventDefault(); onClose(); }}
-    onClick={event => { if (event.target === event.currentTarget) onClose(); }}>
-    <div className="dialog-shell">
-      <header className="dialog-header">
-        <div><h2 id={titleId}>{title}</h2>{subtitle && <p>{subtitle}</p>}</div>
-        <button type="button" className="icon-button" aria-label="Close dialog" onClick={onClose}><X size={20} /></button>
-      </header>
-      {children}
-    </div>
-  </dialog>;
+  useEffect(() => { heading.current?.focus(); }, []);
+  return <section className="paper-editor" aria-labelledby={titleId}>
+    <header className="paper-editor-heading"><div>
+      <button type="button" className="text-button" disabled={busy} onClick={onClose}><ArrowLeft size={16} /> {backLabel}</button>
+      <h1 ref={heading} id={titleId} tabIndex={-1}>{title}</h1>
+      {subtitle && <p>{subtitle}</p>}
+    </div>{dirty && <span className="membership-label">Unsaved changes</span>}</header>
+    {children}
+  </section>;
+}
+
+export function useReportDirty(dirty: boolean, onDirty: (dirty: boolean) => void) {
+  useEffect(() => { onDirty(dirty); }, [dirty, onDirty]);
+  useEffect(() => () => onDirty(false), [onDirty]);
 }
 
 export function Field({ label, help, children, wide }: {
@@ -48,17 +46,17 @@ export function ErrorNotice({ message }: { message: string }) {
   return message ? <p role="alert" className="form-error">{message}</p> : null;
 }
 
-export function PaperDetails({ paper, fields, relation, claims, selected, onEdit, onToggle, onClaim, onClose, children }: {
-  paper: Paper; fields: ReviewField[]; relation: Relation; claims: Claim[]; selected: boolean; onEdit?: () => void; onToggle: () => void; onClaim: (id: string) => void; onClose: () => void; children: ReactNode;
+export function PaperDetails({ paper, fields, relation, claims, selected, onEdit, onToggle, onClaim, onClose, backLabel, children }: {
+  paper: Paper; fields: ReviewField[]; relation: Relation; claims: Claim[]; selected: boolean; onEdit?: () => void; onToggle: () => void; onClaim: (id: string) => void; onClose: () => void; backLabel: string; children: ReactNode;
 }) {
   const links = claims.flatMap(claim => claim.evidence.filter(item => item.paperId === paper.id).map(item => ({ claim, item })));
-  return <Modal title="Paper details" onClose={onClose} drawer>
-    <div className="dialog-scroll paper-details">
+  return <EditorPage title={paper.title} onClose={onClose} backLabel={backLabel}>
+    <div className="card paper-details">
       <div className="detail-top"><span className="paper-glyph large"><FileText size={23} /></span><RelationTag relation={relation} /></div>
-      <h3>{paper.title}</h3>
       <p className="detail-byline">{[paper.authors.replace(/\s+and\s+/g, "; "), paper.year, paper.venue].filter(Boolean).join(" · ")}</p>
       <Tags tags={paper.tags} />
       <div className="detail-actions">
+        {onEdit && <button type="button" className="button primary compact" onClick={onEdit}><Pencil size={15} /> Edit paper</button>}
         {paper.url && <a className="button secondary compact" href={paper.url} target="_blank" rel="noreferrer">Open source <ArrowUpRight size={15} /></a>}
         <button type="button" className={selected ? "button secondary compact is-selected" : "button secondary compact"} onClick={onToggle}>{selected ? <Check size={15} /> : <Columns3 size={15} />}{selected ? "In comparison" : "Add to comparison"}</button>
       </div>
@@ -76,17 +74,20 @@ export function PaperDetails({ paper, fields, relation, claims, selected, onEdit
       </section>
       {children}
     </div>
-    <footer className="dialog-footer">{onEdit ? <button type="button" className="button primary" onClick={onEdit}><Pencil size={15} /> Edit paper</button> : <button type="button" className="button secondary" onClick={onClose}>Close</button>}</footer>
-  </Modal>;
+  </EditorPage>;
 }
 
-export function ProfileForm({ profile, fields, onClose, onSave }: { profile: Profile; fields: ReviewField[]; onClose: () => void; onSave?: (profile: Profile, addedFields: ReviewField[]) => Promise<string> }) {
+export function ProfileForm({ profile, fields, backLabel, onClose, onSave, onDirty }: {
+  profile: Profile; fields: ReviewField[]; backLabel: string; onClose: () => void; onSave?: (profile: Profile, addedFields: ReviewField[]) => Promise<string>; onDirty: (dirty: boolean) => void;
+}) {
   const [draft, setDraft] = useState(profile);
   const [addedFields, setAddedFields] = useState<ReviewField[]>([]);
   const [fieldLabel, setFieldLabel] = useState("");
   const allFields = [...fields, ...addedFields];
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const dirty = JSON.stringify(draft) !== JSON.stringify(profile) || addedFields.length > 0 || Boolean(fieldLabel.trim());
+  useReportDirty(dirty, onDirty);
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!onSave) return;
@@ -104,34 +105,39 @@ export function ProfileForm({ profile, fields, onClose, onSave }: { profile: Pro
     setFieldLabel("");
     setError("");
   }
-  return <Modal title="Reference profile" subtitle="Your approach appears alongside the papers in the comparison." onClose={() => { if (!saving) onClose(); }} drawer>
-    <form className="dialog-form" onSubmit={save}>
-      <div className="dialog-scroll form-content">
+  return <EditorPage title="Reference Profile" subtitle="Your proposal appears alongside the papers in the comparison." backLabel={backLabel} busy={saving} dirty={dirty} onClose={onClose}>
+    <form className="card" onSubmit={save}>
+      <fieldset className="paper-editor-fields form-content" disabled={saving}>
         <div className="form-grid">
-          <Field label="Approach name" wide><input required maxLength={130} readOnly={!onSave} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
-          {allFields.filter(field => field.profile).map(({ id, label, description }) => <Field key={id} label={label} wide><textarea rows={3} maxLength={12000} placeholder={onSave ? description : "—"} readOnly={!onSave} value={draft.values[id] ?? ""}
+          <Field label="Proposal name" wide><input required maxLength={130} readOnly={!onSave} value={draft.name} onChange={e => setDraft({ ...draft, name: e.target.value })} /></Field>
+          {allFields.filter(field => field.profile).map(({ id, label, description }) => <Field key={id} label={label}><textarea rows={3} maxLength={12000} placeholder={onSave ? description : "—"} readOnly={!onSave} value={draft.values[id] ?? ""}
             onChange={e => setDraft({ ...draft, values: { ...draft.values, [id]: e.target.value } })} /></Field>)}
           {onSave && <div className="inline-field full profile-add"><Field label="New profile field"><input maxLength={75} value={fieldLabel} placeholder="e.g. Unit of analysis"
             onChange={event => setFieldLabel(event.target.value)} onKeyDown={event => { if (event.key === "Enter") { event.preventDefault(); addField(); } }} /></Field>
             <button type="button" className="button secondary compact" disabled={!fieldLabel.trim() || saving} onClick={addField}><Plus size={15} /> Add field</button></div>}
           <Field label="Source note" wide><textarea rows={2} maxLength={12000} readOnly={!onSave} value={draft.source} onChange={e => setDraft({ ...draft, source: e.target.value })} /></Field>
         </div>
-      </div>
-      <footer className="dialog-footer"><ErrorNotice message={error} /><button className="button secondary" type="button" onClick={onClose} disabled={saving}>{onSave ? "Cancel" : "Close"}</button>
-        {onSave && <button type="submit" className="button primary" disabled={saving}>{saving ? "Saving…" : "Save profile"}</button>}</footer>
+      </fieldset>
+      {onSave && <footer className="form-actions paper-editor-footer"><ErrorNotice message={error} /><button className="button secondary" type="button" onClick={onClose} disabled={saving}>Cancel</button>
+        <button type="submit" className="button primary" disabled={saving}>{saving ? "Saving…" : "Save profile"}</button></footer>
+      }
     </form>
-  </Modal>;
+  </EditorPage>;
 }
 
-export function ClaimForm({ claim, papers, onClose, onSave, onDelete }: {
-  claim?: Claim; papers: Paper[]; onClose: () => void; onSave: (claim: Claim) => Promise<string>; onDelete: (id: string) => Promise<string>;
+export function ClaimForm({ claim, papers, backLabel, onClose, onSave, onDelete, onDirty }: {
+  claim?: Claim; papers: Paper[]; backLabel: string; onClose: () => void; onSave: (claim: Claim) => Promise<string>;
+  onDelete: (id: string) => Promise<string>; onDirty: (dirty: boolean) => void;
 }) {
-  const [draft, setDraft] = useState<Claim>(() => claim ?? { id: newId(), title: "", category: "", statement: "", status: "Draft", evidence: [] });
+  const [initial] = useState<Claim>(() => claim ?? { id: newId(), title: "", category: "", statement: "", status: "Draft", evidence: [] });
+  const [draft, setDraft] = useState(initial);
   const [paperId, setPaperId] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [deletePrompt, setDeletePrompt] = useState(false);
   const available = papers.filter(paper => !draft.evidence.some(link => link.paperId === paper.id));
+  const dirty = JSON.stringify(initial) !== JSON.stringify(draft) || Boolean(paperId);
+  useReportDirty(dirty, onDirty);
   function addLink() {
     if (!available.some(paper => paper.id === paperId)) return;
     setDraft({ ...draft, evidence: [...draft.evidence, { paperId, role: "Closest comparator", note: "" }] });
@@ -154,13 +160,13 @@ export function ClaimForm({ claim, papers, onClose, onSave, onDelete }: {
     setError(await onDelete(claim.id));
     setSaving(false);
   }
-  return <Modal title={claim ? "Edit claim" : "Add a claim"} subtitle="Connect a positioning statement to the papers that support or qualify it." onClose={() => { if (!saving) onClose(); }} drawer>
-    <form className="dialog-form" onSubmit={save}>
-      <div className="dialog-scroll form-content">
+  return <EditorPage title={claim ? "Edit claim" : "Add a claim"} subtitle="Connect a positioning statement to the papers that support or qualify it." backLabel={backLabel} busy={saving} dirty={dirty} onClose={onClose}>
+    <form className="card" onSubmit={save}>
+      <fieldset className="paper-editor-fields form-content" disabled={saving}>
         <div className="form-grid">
           <Field label="Claim title" wide><input required maxLength={160} value={draft.title} onChange={e => setDraft({ ...draft, title: e.target.value })} placeholder="What contribution are you positioning?" /></Field>
-          <Field label="Category" wide><input maxLength={75} placeholder="e.g. Evaluation or Theory" value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })} /></Field>
-          <Field label="Status" wide><select value={draft.status} onChange={e => setDraft({ ...draft, status: e.target.value as Claim["status"] })}>{claimStatuses.map(status => <option key={status}>{status}</option>)}</select></Field>
+          <Field label="Category"><input maxLength={75} placeholder="e.g. Evaluation or Theory" value={draft.category} onChange={e => setDraft({ ...draft, category: e.target.value })} /></Field>
+          <Field label="Status"><select value={draft.status} onChange={e => setDraft({ ...draft, status: e.target.value as Claim["status"] })}>{claimStatuses.map(status => <option key={status}>{status}</option>)}</select></Field>
           <Field label="Statement" wide><textarea rows={4} maxLength={12000} value={draft.statement} onChange={e => setDraft({ ...draft, statement: e.target.value })} placeholder="State the contribution and the scope of the comparison." /></Field>
         </div>
         <h3 className="form-heading">Paper evidence</h3>
@@ -176,20 +182,20 @@ export function ClaimForm({ claim, papers, onClose, onSave, onDelete }: {
           </div>;
         })}
         {deletePrompt && <div className="delete-prompt"><strong>Delete this claim?</strong><p>The linked papers will stay in your library.</p><button type="button" className="button danger compact" disabled={saving} onClick={remove}>Delete claim</button><button type="button" className="button secondary compact" onClick={() => setDeletePrompt(false)}>Keep claim</button></div>}
-      </div>
-      <footer className="dialog-footer"><ErrorNotice message={error} />
+      </fieldset>
+      <footer className="form-actions paper-editor-footer"><ErrorNotice message={error} />
         {claim && <button type="button" className="icon-button delete-action" aria-label="Delete claim" title="Delete claim" onClick={() => setDeletePrompt(true)} disabled={saving}><Trash2 size={17} /></button>}
         <button className="button secondary" type="button" onClick={onClose} disabled={saving}>Cancel</button>
         <button className="button primary" type="submit" disabled={saving}>{saving ? "Saving…" : "Save claim"}</button>
       </footer>
     </form>
-  </Modal>;
+  </EditorPage>;
 }
 
 
 const themes = {
-  Light: { lavender: "Lavender", paper: "Paper" },
-  Dark: { midnight: "Midnight", forest: "Forest" },
+  Light: { lavender: "Lavender", paper: "Paper", sage: "Sage", ocean: "Ocean", rose: "Rose" },
+  Dark: { midnight: "Midnight", forest: "Forest", graphite: "Graphite", navy: "Navy", ember: "Ember" },
 };
 
 export function ThemeControl() {

@@ -9,7 +9,7 @@ await mkdir(staging);
 await cp(new URL("../public/", import.meta.url), staging, { recursive: true });
 const licenses = new URL("licenses/", staging);
 await mkdir(licenses);
-for (const name of ["react", "react-dom", "scheduler", "lucide-react", "katex", "zod"]) {
+for (const name of ["react", "react-dom", "scheduler", "lucide-react", "katex", "markdown-it", "zod"]) {
   await cp(new URL("../node_modules/" + name + "/LICENSE", import.meta.url), new URL(name + ".txt", licenses));
 }
 await build({

@@ -2,28 +2,55 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import {
   ArrowDownWideNarrow, ArrowLeft, ArrowRight, ArrowUpRight, BookOpen, Bookmark, Check, ChevronDown,
   ChevronLeft, ChevronRight, CircleAlert, Columns3, Download, FileText, Layers3,
-  LibraryBig, LockKeyhole, Plus, Search, Settings2, SquarePen, Target, X,
+  LibraryBig, LockKeyhole, NotebookPen, Plus, Search, Settings2, SquarePen, Target, X,
 } from "lucide-react";
-import { authorLabel, bibliography, canEdit, citationKey, exportReview as exportDocument, latexText, type Claim, type DraftKey, type Field, type Paper, type Profile, type Review, type ReviewInfo, type ReviewSummary, type User } from "./model";
-import { api, errorMessage } from "./client";
-import { Settings } from "./settings";
+import { authorLabel, bibliography, canEdit, citationKey, exportReview as exportDocument, latexText, type Claim, type Field, type Paper, type Profile, type Review, type ReviewInfo, type ReviewSummary, type User } from "./model";
+import { api, errorMessage, writingPath, type WritingDocument } from "./client";
+import { Settings, settingsSections } from "./settings";
 import { Pdfs, Thread } from "./threads";
 import { ClaimForm, PaperDetails, ProfileForm, RelationTag, Tags } from "./review-ui";
 import { PaperEditor } from "./paper-editor";
-import { Comparison, Drafts, Positioning, download } from "./review-views";
+import { Comparison, Positioning, download } from "./review-views";
+import { Writing, type ClaimInsertion } from "./writing";
 
 const navigation = {
   library: { label: "Paper library", icon: LibraryBig },
   compare: { label: "Compare papers", icon: Columns3 },
   positioning: { label: "Positioning", icon: Target },
   drafts: { label: "Drafts", icon: SquarePen },
+  notes: { label: "Notes", icon: NotebookPen },
 } as const;
 
 type View = keyof typeof navigation;
-type Dialog = { kind: "details" | "claim"; id?: string } | { kind: "profile" } | { kind: "settings"; section?: "Fields" | "Relations" | "Tags" };
+type SettingsSection = typeof settingsSections[number];
+type EditorPage = { kind: "paper" | "details" | "claim"; id: string } | { kind: "profile" } | { kind: "settings"; section?: SettingsSection };
 type Sort = "review" | "year" | "oldest" | "title";
 const PAGE_SIZE = 8;
 const MAX_COMPARE = 6;
+
+function readEditor(hash: string, editable: boolean, review: Review): EditorPage | undefined {
+  if (hash === "profile") return { kind: "profile" };
+  const paper = hash.match(/^paper\/([a-zA-Z0-9_-]+)(\/edit)?$/);
+  if (paper) {
+    const [, id, edit] = paper;
+    const exists = review.papers.some(item => item.id === id);
+    if (edit && editable && (id === "new" || exists)) return { kind: "paper", id };
+    if (exists) return { kind: "details", id };
+  }
+  if (!editable) return;
+  const claim = hash.match(/^claim\/([a-zA-Z0-9_-]+)\/edit$/);
+  if (claim && (claim[1] === "new" || review.claims.some(item => item.id === claim[1]))) return { kind: "claim", id: claim[1] };
+  if (hash === "settings") return { kind: "settings" };
+  const section = settingsSections.find(item => hash === "settings/" + item.toLowerCase());
+  if (section) return { kind: "settings", section };
+}
+
+function editorHash(editor: EditorPage) {
+  if (editor.kind === "profile") return "#profile";
+  if (editor.kind === "settings") return editor.section ? "#settings/" + editor.section.toLowerCase() : "#settings";
+  if (editor.kind === "details") return "#paper/" + editor.id;
+  return "#" + editor.kind + "/" + editor.id + "/edit";
+}
 
 type Props = {
   initial: Review; initialRevision: number; initialInfo: ReviewSummary; user: User | null;
@@ -35,26 +62,26 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
   const editable = canEdit(user);
   const [info, setInfo] = useState(initialInfo);
   const [review, setReview] = useState(initial);
-  const papersRef = useRef(review.papers);
-  papersRef.current = review.papers;
+  const reviewRef = useRef(review);
+  reviewRef.current = review;
   const revision = useRef(initialRevision);
   const saving = useRef(false);
   const [sync, setSync] = useState<"saved" | "saving" | "error">("saved");
   const [view, setView] = useState<View>("library");
-  const [dialog, setDialog] = useState<Dialog>();
-  const [editor, setEditor] = useState<string>();
-  const [paperDirty, setPaperDirty] = useState(false);
-  const paperDirtyRef = useRef(false);
-  const editorRef = useRef<string | undefined>(undefined);
-  const activeHash = useRef(window.location.hash);
+  const [editor, setEditor] = useState<EditorPage>();
+  const [editorDirty, setEditorDirty] = useState(false);
+  const editorDirtyRef = useRef(false);
+  const editorRef = useRef<EditorPage | undefined>(undefined);
+  const activeHash = useRef<string>(undefined);
   const editorReturn = useRef({ view: "library" as View, scroll: 0 });
-  const onPaperDirty = useCallback((dirty: boolean) => { paperDirtyRef.current = dirty; setPaperDirty(dirty); }, []);
+  const onEditorDirty = useCallback((dirty: boolean) => { editorDirtyRef.current = dirty; setEditorDirty(dirty); }, []);
   const [selection, setSelection] = useState<string[]>([]);
 
   const [highlight, setHighlight] = useState<string>();
   const [toast, setToast] = useState("");
-  const [drafts, setDrafts] = useState(initial.drafts);
-  const [draftTab, setDraftTab] = useState<DraftKey>("related");
+  const [draftDirty, setDraftDirty] = useState(false);
+  const [noteDirty, setNoteDirty] = useState(false);
+  const [claimInsertion, setClaimInsertion] = useState<ClaimInsertion>();
   const [query, setQuery] = useState("");
   const [relation, setRelation] = useState("");
   const [filterTag, setFilterTag] = useState("");
@@ -67,14 +94,9 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
   const toastTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const relationMap = useMemo(() => new Map(review.relations.map(item => [item.id, item])), [review.relations]);
-  const draftDirty = drafts.related !== review.drafts.related || drafts.contribution !== review.drafts.contribution;
-  useEffect(() => {
-    onDraftDirty(draftDirty || paperDirty);
-    if (!draftDirty && !paperDirty) return;
-    function protectDraft(event: BeforeUnloadEvent) { event.preventDefault(); }
-    window.addEventListener("beforeunload", protectDraft);
-    return () => { window.removeEventListener("beforeunload", protectDraft); onDraftDirty(false); };
-  }, [draftDirty, paperDirty, onDraftDirty]);
+  const dirty = draftDirty || noteDirty || editorDirty;
+  useEffect(() => { onDraftDirty(dirty); }, [dirty, onDraftDirty]);
+  useEffect(() => () => onDraftDirty(false), [onDraftDirty]);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -95,18 +117,25 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
       const url = new URL(window.location.href);
       if (url.searchParams.get("review") !== initialInfo.id || url.searchParams.has("admin")) return;
       const nextHash = window.location.hash;
-      if (nextHash === activeHash.current && editorRef.current !== undefined) return;
-      if (editorRef.current && paperDirtyRef.current && !window.confirm("Discard unsaved paper changes?")) {
-        window.history.pushState(null, "", window.location.pathname + window.location.search + activeHash.current);
+      if (nextHash === activeHash.current) return;
+      if (editorRef.current && (saving.current || (editorDirtyRef.current && !window.confirm("Discard unsaved changes?")))) {
+        window.history.pushState(null, "", window.location.pathname + window.location.search + (activeHash.current ?? ""));
         return;
       }
       const hash = nextHash.slice(1);
-      const match = hash.match(/^paper\/(new|[a-zA-Z0-9_-]+)\/edit$/);
-      const id = match?.[1];
-      const valid = editable && id && (id === "new" || papersRef.current.some(paper => paper.id === id));
-      editorRef.current = valid ? id : undefined;
-      setEditor(editorRef.current); onPaperDirty(false); setDialog(undefined);
-      if (!valid) setView(Object.hasOwn(navigation, hash) ? hash as View : "library");
+      const next = readEditor(hash, editable, reviewRef.current);
+      editorRef.current = next;
+      setEditor(next);
+      onEditorDirty(false);
+      if (next) {
+        if (activeHash.current === undefined) {
+          const view = next.kind === "profile" ? "compare" : next.kind === "claim" ? "positioning" : "library";
+          editorReturn.current = { view, scroll: 0 };
+          setView(view);
+        }
+      } else {
+        setView(Object.hasOwn(navigation, hash) ? hash as View : "library");
+      }
       activeHash.current = nextHash;
       window.scrollTo({ top: 0, behavior: "instant" });
     }
@@ -114,10 +143,10 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     window.addEventListener("popstate", onLocation);
     window.addEventListener("hashchange", onLocation);
     return () => { window.removeEventListener("popstate", onLocation); window.removeEventListener("hashchange", onLocation); };
-  }, [editable, initialInfo.id, onPaperDirty]);
+  }, [editable, initialInfo.id, onEditorDirty]);
 
   function canLeaveEditor() {
-    return !saving.current && (!paperDirtyRef.current || window.confirm("Discard unsaved paper changes?"));
+    return !saving.current && (!editorDirtyRef.current || window.confirm("Discard unsaved changes?"));
   }
 
   function editorLocation(hash: string, replace = false) {
@@ -126,37 +155,54 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     activeHash.current = hash;
   }
 
-  function editPaper(id = "new") {
-    editorReturn.current = { view, scroll: window.scrollY };
-    setDialog(undefined); setExportOpen(false);
-    setEditor(id); editorRef.current = id; onPaperDirty(false);
-    editorLocation("#paper/" + id + "/edit");
+  function showEditor(next: EditorPage, replace = false) {
+    setExportOpen(false);
+    setEditor(next); editorRef.current = next; onEditorDirty(false);
+    editorLocation(editorHash(next), replace);
     window.scrollTo({ top: 0, behavior: "instant" });
   }
 
+  function openEditor(next: EditorPage) {
+    if (editorHash(next) === activeHash.current || (editorRef.current && !canLeaveEditor())) return;
+    if (!editorRef.current) editorReturn.current = { view, scroll: window.scrollY };
+    showEditor(next);
+  }
+
+  function editPaper(id = "new") { openEditor({ kind: "paper", id }); }
+  function openPaper(id: string) { openEditor({ kind: "details", id }); }
+
   function finishEditor() {
-    setEditor(undefined); editorRef.current = undefined; onPaperDirty(false);
-    setView(editorReturn.current.view);
-    editorLocation(editorReturn.current.view === "library" ? "" : "#" + editorReturn.current.view, true);
-    requestAnimationFrame(() => window.scrollTo({ top: editorReturn.current.scroll, behavior: "instant" }));
+    setEditor(undefined); editorRef.current = undefined; onEditorDirty(false);
+    const { view: returnView, scroll } = editorReturn.current;
+    setView(returnView);
+    editorLocation(returnView === "library" ? "" : "#" + returnView, true);
+    requestAnimationFrame(() => window.scrollTo({ top: scroll, behavior: "instant" }));
+  }
+
+  function closeEditor() {
+    if (canLeaveEditor()) finishEditor();
   }
 
   function go(destination: View, claimId?: string) {
-    if (editorRef.current) { if (!canLeaveEditor()) return; finishEditor(); }
+    const wasEditing = Boolean(editorRef.current);
+    if (wasEditing) {
+      if (!canLeaveEditor()) return;
+      setEditor(undefined); editorRef.current = undefined; onEditorDirty(false);
+    }
     setHighlight(claimId);
     setExportOpen(false);
-    if (destination !== view || editor) {
+    if (destination !== view || wasEditing) {
       editorLocation(destination === "library" ? "" : "#" + destination);
       setView(destination);
       window.scrollTo({ top: 0, behavior: "instant" });
     }
   }
 
-  function notify(message: string) {
+  const notify = useCallback((message: string) => {
     setToast(message);
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(""), 3500);
-  }
+  }, []);
 
   async function persist(next: Review, message: string): Promise<string> {
     if (!editable) return "An editor account is required.";
@@ -164,7 +210,9 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     saving.current = true;
     setSync("saving");
     try {
-      const result = await api<{ revision: number }>("/reviews/" + info.id, { method: "PUT", data: { revision: revision.current, review: next } });
+      const result = await api<{ revision: number }>("/reviews/" + info.id, {
+        method: "PUT", data: { revision: revision.current, review: next },
+      });
       revision.current = result.revision;
       setReview(next);
       setSync("saved");
@@ -183,8 +231,7 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     const papers = exists ? review.papers.map(item => item.id === paper.id ? paper : item) : [...review.papers, paper];
     const error = await persist({ ...review, papers, fields: [...review.fields, ...addedFields], tags: [...new Set([...review.tags, ...paper.tags])] }, exists ? "Paper updated" : "Paper added");
     if (!error) {
-      finishEditor();
-      setDialog({ kind: "details", id: paper.id });
+      showEditor({ kind: "details", id: paper.id }, true);
     }
     return error;
   }
@@ -192,7 +239,7 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
   async function removePaper(id: string) {
     const claims = review.claims.map(claim => ({ ...claim, evidence: claim.evidence.filter(link => link.paperId !== id) }));
     const error = await persist({ ...review, papers: review.papers.filter(paper => paper.id !== id), claims }, "Paper deleted");
-    if (!error) { finishEditor(); setSelection(current => current.filter(item => item !== id)); setDialog(undefined); }
+    if (!error) { finishEditor(); setSelection(current => current.filter(item => item !== id)); }
     return error;
   }
 
@@ -210,7 +257,7 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
 
   async function saveProfile(profile: Profile, addedFields: Field[]) {
     const error = await persist({ ...review, profile, fields: [...review.fields, ...addedFields] }, "Reference profile updated");
-    if (!error) setDialog(undefined);
+    if (!error) finishEditor();
     return error;
   }
 
@@ -218,13 +265,17 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     const exists = review.claims.some(item => item.id === claim.id);
     const claims = exists ? review.claims.map(item => item.id === claim.id ? claim : item) : [...review.claims, claim];
     const error = await persist({ ...review, claims }, exists ? "Claim updated" : "Claim added");
-    if (!error) { setDialog(undefined); go("positioning", claim.id); }
+    if (!error) {
+      editorReturn.current = { view: "positioning", scroll: editorReturn.current.scroll };
+      finishEditor();
+      setHighlight(claim.id);
+    }
     return error;
   }
 
   async function removeClaim(id: string) {
     const error = await persist({ ...review, claims: review.claims.filter(claim => claim.id !== id) }, "Claim deleted");
-    if (!error) setDialog(undefined);
+    if (!error) finishEditor();
     return error;
   }
 
@@ -235,15 +286,7 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     const citation = keys.length ? "~\\cite{" + keys.join(",") + "}" : "";
     const statement = latexText(claim.statement.trim());
     const body = statement && citation ? statement.replace(/\.$/, "") + citation + "." : statement || citation.trimStart();
-    const next = [drafts.contribution.trimEnd(), heading + (body ? "\n" + body : "")].filter(Boolean).join("\n\n");
-    if (next.length > 120000) { notify("The contribution draft has reached its character limit."); return; }
-    if (drafts.contribution.includes(heading)) {
-      notify("This claim is already in the contribution draft.");
-    } else {
-      setDrafts({ ...drafts, contribution: next });
-      notify("Claim inserted into the draft");
-    }
-    setDraftTab("contribution");
+    setClaimInsertion({ heading, content: heading + (body ? "\n" + body : "") });
     go("drafts");
   }
 
@@ -290,25 +333,43 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     document.getElementById("paper-library")?.scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
-  function exportReview(format: "json" | "bib") {
+  async function exportReview(format: "json" | "bib") {
     setExportOpen(false);
     if (format === "bib") {
       download("related_work.bib", bibliography(review.papers));
-    } else {
-      download("literature-review.json", JSON.stringify(exportDocument(info, { ...review, drafts }), null, 2), "application/json");
+      notify("Bibliography downloaded");
+      return;
     }
-    notify(format === "bib" ? "Bibliography downloaded" : "Review downloaded");
+    try {
+      const [{ documents: drafts }, { documents: notes }] = await Promise.all([
+        api<{ documents: WritingDocument[] }>(writingPath(info.id, "drafts")),
+        api<{ documents: WritingDocument[] }>(writingPath(info.id, "notes")),
+      ]);
+      const entries = (documents: WritingDocument[]) => documents.map(({ id, title, content }) => ({ id, title, content }));
+      const json = exportDocument(info, review, { drafts: entries(drafts), notes: entries(notes) });
+      download("literature-review.json", JSON.stringify(json, null, 2), "application/json");
+      notify("Review downloaded");
+    } catch (error) {
+      notify(errorMessage(error));
+    }
   }
 
   const selectedPapers = selection.flatMap(id => review.papers.filter(paper => paper.id === id));
-  const currentPaper = dialog && "id" in dialog ? review.papers.find(paper => paper.id === dialog.id) : undefined;
-  const editingPaper = editor ? review.papers.find(paper => paper.id === editor) : undefined;
-  const currentClaim = dialog?.kind === "claim" ? review.claims.find(claim => claim.id === dialog.id) : undefined;
-  const openPaper = (id: string) => setDialog({ kind: "details", id });
-  const closeDialog = () => setDialog(undefined);
+  const currentPaper = editor?.kind === "details" || editor?.kind === "paper" ? review.papers.find(paper => paper.id === editor.id) : undefined;
+  const currentClaim = editor?.kind === "claim" ? review.claims.find(claim => claim.id === editor.id) : undefined;
+  const editorTitle = editor?.kind === "paper" ? (currentPaper ? "Edit paper" : "Add paper")
+    : editor?.kind === "details" ? "Paper details"
+    : editor?.kind === "claim" ? (currentClaim ? "Edit claim" : "Add claim")
+    : editor?.kind === "profile" ? "Reference Profile"
+    : editor?.kind === "settings" ? "Review settings"
+    : navigation[view].label;
+  const backLabel = "Back to " + navigation[editorReturn.current.view].label.toLowerCase();
 
   return <div className="site-shell">
-    <a className="skip-link" href="#workspace-main">Skip to content</a>
+    <a className="skip-link" href="#workspace-main" onClick={event => {
+      event.preventDefault();
+      document.getElementById("workspace-main")?.focus();
+    }}>Skip to content</a>
     <aside className="sidebar">
       <button type="button" className="brand" onClick={onReviews}>
         <span className="brand-mark"><BookOpen size={21} strokeWidth={1.85} /></span>
@@ -319,9 +380,9 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
           <button key={key} type="button" onClick={() => go(key as View)} aria-current={!editor && view === key ? "page" : undefined}><Icon size={19} strokeWidth={1.75} /><span>{label}</span></button>)}
       </nav>
       <div className="sidebar-end">
-        <button className="reference-tile" type="button" onClick={() => setDialog({ kind: "profile" })}>
+        <button className="reference-tile" type="button" onClick={() => openEditor({ kind: "profile" })}>
           <span className="reference-icon"><Target size={17} /></span>
-          <span><small>My approach</small><strong>{review.profile.name}</strong></span>
+          <span>{review.profile.name !== "Proposal" && <small>Proposal</small>}<strong>{review.profile.name}</strong></span>
           <ArrowUpRight size={15} className="reference-arrow" />
         </button>
         <div className="private"><LockKeyhole size={14} /> {info.public ? "Public review" : "Private review"}</div>
@@ -330,19 +391,34 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
     <div className="main-column">
       <header className="topbar workspace-bar">
         <div className="breadcrumbs"><button className="text-button back-library" type="button" onClick={onReviews}><ArrowLeft size={15} /><span>All reviews</span></button>
-          <ChevronRight size={14} /><strong>{editor ? (editingPaper ? "Edit paper" : "Add paper") : navigation[view].label}</strong></div>
+          <ChevronRight size={14} /><strong>{editorTitle}</strong></div>
         <div className="header-actions">
           {editable ? <div className={"sync-label " + sync} role="status">
             {sync === "error" ? <CircleAlert size={15} /> : sync === "saving" ? <span className="sync-spinner" /> : <span className="sync-dot" />}
-            <span>{sync === "saving" ? "Saving…" : sync === "error" ? "Last change unsaved" : paperDirty ? "Paper edits unsaved" : draftDirty ? "Draft edits unsaved" : "All changes saved"}</span>
+            <span>{sync === "saving" ? "Saving…" : sync === "error" ? "Last change unsaved" : dirty ? "Edits unsaved" : "All changes saved"}</span>
           </div> : <span className="membership-label">{user?.role === "commenter" ? "Commenter" : "Read only"}</span>}
           {accountControls}
         </div>
       </header>
       <main className="main-content" id="workspace-main" tabIndex={-1}>
-        {editor && editable && <PaperEditor key={editor} paper={editingPaper} fields={review.fields} relations={review.relations} savedTags={tags}
-          usedCitationKeys={review.papers.filter(paper => paper.id !== editingPaper?.id).map(citationKey)}
-          onClose={() => { if (canLeaveEditor()) finishEditor(); }} onSave={savePaper} onDelete={removePaper} onDirty={onPaperDirty} />}
+        {editor?.kind === "paper" && editable && <PaperEditor key={editor.id} paper={currentPaper} fields={review.fields} relations={review.relations} savedTags={tags}
+          usedCitationKeys={review.papers.filter(paper => paper.id !== currentPaper?.id).map(citationKey)}
+          backLabel={backLabel} onClose={closeEditor} onSave={savePaper} onDelete={removePaper} onDirty={onEditorDirty} />}
+        {editor?.kind === "details" && currentPaper && <PaperDetails key={currentPaper.id} paper={currentPaper} fields={review.fields} relation={relationMap.get(currentPaper.relation)!} claims={review.claims} selected={selection.includes(currentPaper.id)}
+          backLabel={backLabel} onEdit={editable ? () => editPaper(currentPaper.id) : undefined} onToggle={() => togglePaper(currentPaper.id)} onClaim={id => go("positioning", id)} onClose={closeEditor}>
+          <Pdfs reviewId={info.id} paperId={currentPaper.id} user={user} publicPdfs={info.publicPdfs} />
+          <Thread reviewId={info.id} kind="paper" target={currentPaper.id} user={user} onLogin={onLogin} />
+        </PaperDetails>}
+        {editable && editor?.kind === "claim" && <ClaimForm key={editor.id} claim={currentClaim} papers={review.papers} backLabel={backLabel}
+          onClose={closeEditor} onDirty={onEditorDirty} onSave={saveClaim} onDelete={removeClaim} />}
+        {editor?.kind === "profile" && <ProfileForm profile={review.profile} fields={review.fields} backLabel={backLabel}
+          onClose={closeEditor} onDirty={onEditorDirty} onSave={editable ? saveProfile : undefined} />}
+        {editable && editor?.kind === "settings" && <Settings key={editor.section} review={review} info={info} section={editor.section} backLabel={backLabel} onInfo={saveInfo}
+          onSave={async next => {
+            const error = await persist(next, "Review settings saved");
+            if (!error) clearFilters();
+            return error;
+          }} onClose={closeEditor} onSaved={finishEditor} onDirty={onEditorDirty} />}
         {!editor && view === "library" && <>
           <Hero info={info} onAdd={editable ? () => editPaper() : undefined} onCompare={() => go("compare")} />
           <div className="stats">
@@ -355,10 +431,10 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
             <div className="section-heading">
               <div><h2 id="library-title">Paper library</h2><p>Find papers by relation, tag, and publication year.</p></div>
               <div className="section-actions">
-              {editable && <button className="button secondary" type="button" aria-label="Review settings" title="Review settings" onClick={() => setDialog({ kind: "settings" })}><Settings2 size={16} /> <span>Review settings</span></button>}
+              {editable && <button className="button secondary" type="button" aria-label="Review settings" title="Review settings" onClick={() => openEditor({ kind: "settings" })}><Settings2 size={16} /> <span>Review settings</span></button>}
               <div className="export-menu" ref={exportMenu}>
                 <button type="button" className="button secondary" aria-expanded={exportOpen} onClick={() => setExportOpen(!exportOpen)}><Download size={16} /> Export <ChevronDown size={14} /></button>
-                {exportOpen && <div className="dropdown"><button type="button" onClick={() => exportReview("json")}>Review and drafts (.json)</button><button type="button" onClick={() => exportReview("bib")}>Bibliography (.bib)</button></div>}
+                {exportOpen && <div className="dropdown"><button type="button" onClick={() => exportReview("json")}>Review, drafts, and notes (.json)</button><button type="button" onClick={() => exportReview("bib")}>Bibliography (.bib)</button></div>}
               </div>
               </div>
             </div>
@@ -418,28 +494,17 @@ export default function Workspace({ initial, initialRevision, initialInfo, user,
           </section>
         </>}
         {!editor && view === "compare" && <Comparison profile={review.profile} fields={review.fields} relations={relationMap} selected={selectedPapers} papers={review.papers} max={MAX_COMPARE} editable={editable}
-          onToggle={togglePaper} onProfile={() => setDialog({ kind: "profile" })} onFields={() => setDialog({ kind: "settings", section: "Fields" })} onOpenPaper={openPaper} onLibrary={() => go("library")} />}
+          onToggle={togglePaper} onProfile={() => openEditor({ kind: "profile" })} onFields={() => openEditor({ kind: "settings", section: "Fields" })} onOpenPaper={openPaper} onLibrary={() => go("library")} />}
         {!editor && view === "positioning" && <Positioning claims={review.claims} papers={review.papers} name={review.profile.name} highlight={highlight} editable={editable}
-          onEdit={id => setDialog({ kind: "claim", id })} onAdd={() => setDialog({ kind: "claim" })} onOpenPaper={openPaper}
+          onEdit={id => openEditor({ kind: "claim", id })} onAdd={() => openEditor({ kind: "claim", id: "new" })} onOpenPaper={openPaper}
           onInsertClaim={insertClaim} onDrafts={() => go("drafts")} thread={id => <Thread key={id} reviewId={info.id} kind="claim" target={id} user={user} onLogin={onLogin} />} />}
-        {!editor && view === "drafts" && <Drafts active={draftTab} onTab={setDraftTab} drafts={drafts} saved={review.drafts} papers={review.papers} editable={editable} onChange={setDrafts}
-          onSave={value => persist({ ...review, drafts: value }, "Drafts saved")} onNotify={notify} onBibliography={() => exportReview("bib")}
-          thread={id => <Thread key={id} reviewId={info.id} kind="draft" target={id} user={user} onLogin={onLogin} />} />}
+        <Writing reviewId={info.id} kind="drafts" open={!editor && view === "drafts"} editable={editable} papers={review.papers} insertion={claimInsertion}
+          onDirty={setDraftDirty} onNotify={notify} onBibliography={() => exportReview("bib")}
+          thread={id => <Thread key={id} reviewId={info.id} kind="draft" target={id} user={user} onLogin={onLogin} />} />
+        <Writing reviewId={info.id} kind="notes" open={!editor && view === "notes"} editable={editable}
+          showAttachments={Boolean(user || info.publicPdfs)} onDirty={setNoteDirty} onNotify={notify} />
       </main>
     </div>
-    {dialog?.kind === "details" && currentPaper && <PaperDetails key={currentPaper.id} paper={currentPaper} fields={review.fields} relation={relationMap.get(currentPaper.relation)!} claims={review.claims} selected={selection.includes(currentPaper.id)}
-      onEdit={editable ? () => editPaper(currentPaper.id) : undefined} onToggle={() => togglePaper(currentPaper.id)} onClaim={id => { closeDialog(); go("positioning", id); }} onClose={closeDialog}>
-      <Pdfs reviewId={info.id} paperId={currentPaper.id} user={user} publicPdfs={info.publicPdfs} />
-      <Thread reviewId={info.id} kind="paper" target={currentPaper.id} user={user} onLogin={onLogin} />
-    </PaperDetails>}
-    {editable && dialog?.kind === "claim" && <ClaimForm key={dialog.id || "new"} claim={currentClaim} papers={review.papers} onClose={closeDialog} onSave={saveClaim} onDelete={removeClaim} />}
-    {dialog?.kind === "profile" && <ProfileForm profile={review.profile} fields={review.fields} onClose={closeDialog} onSave={editable ? saveProfile : undefined} />}
-    {editable && dialog?.kind === "settings" && <Settings review={review} info={info} section={dialog.section} onInfo={saveInfo}
-      onSave={async next => {
-        const error = await persist(next, "Review settings saved");
-        if (!error) clearFilters();
-        return error;
-      }} onClose={closeDialog} />}
     {toast && <div role="status" className="toast"><span><Check size={15} /></span>{toast}<button type="button" onClick={() => setToast("")} className="icon-button" aria-label="Dismiss message"><X size={16} /></button></div>}
   </div>;
 }

@@ -11,6 +11,19 @@ export type SiteState = {
 
 export type OpenReview = { info: ReviewSummary; review: Review; revision: number };
 export type ManagedUser = User & { disabled: boolean };
+export type WritingKind = "drafts" | "notes";
+export type WritingDocument = {
+  id: string;
+  title: string;
+  content: string;
+  revision: number;
+  updatedAt: number;
+  attachments: Attachment[];
+};
+
+export function writingPath(reviewId: string, kind: WritingKind) {
+  return "/reviews/" + encodeURIComponent(reviewId) + "/writing/" + kind;
+}
 
 export class ApiError extends Error {
   constructor(message: string, readonly status: number) { super(message); }

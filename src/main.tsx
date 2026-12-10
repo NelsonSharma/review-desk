@@ -3,15 +3,19 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNod
 import { ArrowLeft, ArrowRight, BookOpen, FileUp, LibraryBig, LockKeyhole, Plus, Settings2 } from "lucide-react";
 import { api, ApiError, errorMessage, setSession, type OpenReview, type SiteState } from "./client";
 import { Admin } from "./admin";
-import { Field, Modal, ThemeControl } from "./review-ui";
+import { EditorPage, Field, ThemeControl, useReportDirty } from "./review-ui";
 import { canEdit, type ReviewInfo, type ReviewSummary, type User } from "./model";
 import Workspace from "./workspace";
 import "./globals.css";
 import "katex/dist/katex.min.css";
 
+type ReviewForm = "login" | "new" | "import";
+
 function readRoute() {
   const url = new URL(location.href);
-  return { id: url.searchParams.get("review") || "", admin: url.searchParams.has("admin") };
+  const form = url.searchParams.get("form");
+  return { id: url.searchParams.get("review") || "", admin: url.searchParams.has("admin"),
+    form: form === "login" || form === "new" || form === "import" ? form as ReviewForm : undefined };
 }
 
 function App() {
@@ -20,7 +24,6 @@ function App() {
   const [opened, setOpened] = useState<OpenReview>();
   const [loadError, setLoadError] = useState("");
   const [reviewError, setReviewError] = useState("");
-  const [dialog, setDialog] = useState<"login" | "new" | "import">();
   const [busy, setBusy] = useState(false);
   const [draftDirty, setDraftDirty] = useState(false);
 
@@ -33,6 +36,12 @@ function App() {
     lastLocation.current = location.href;
     setDraftDirty(dirty);
   }, []);
+  useEffect(() => {
+    if (!draftDirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [draftDirty]);
 
   async function refresh() {
     const current = await api<SiteState>("/state");
@@ -44,11 +53,13 @@ function App() {
     refresh().catch(error => setLoadError(errorMessage(error)));
     const onRoute = () => {
       const next = readRoute();
-      if ((next.id !== routeRef.current.id || next.admin !== routeRef.current.admin) && dirtyRef.current && !window.confirm("Leave this page and discard unsaved changes?")) {
+      const current = routeRef.current;
+      const changesPage = next.id !== current.id || next.admin !== current.admin || next.form !== current.form;
+      if (changesPage && dirtyRef.current && !window.confirm("Leave this page and discard unsaved changes?")) {
         history.pushState(null, "", lastLocation.current);
         return;
       }
-      if (!dirtyRef.current || next.id !== routeRef.current.id || next.admin !== routeRef.current.admin) lastLocation.current = location.href;
+      if (!dirtyRef.current || changesPage) lastLocation.current = location.href;
       setRoute(next);
     };
     window.addEventListener("popstate", onRoute);
@@ -78,7 +89,17 @@ function App() {
     if (admin) next.searchParams.set("admin", "1");
     next.hash = "";
     history.pushState(null, "", next);
-    setRoute({ id, admin });
+    setRoute({ id, admin, form: undefined });
+    window.scrollTo(0, 0);
+  }
+
+  function showForm(form?: ReviewForm, confirmed = false) {
+    if (!confirmed && dirtyRef.current && !window.confirm("Leave this page and discard unsaved changes?")) return;
+    const next = new URL(location.href);
+    if (form) next.searchParams.set("form", form);
+    else next.searchParams.delete("form");
+    history[form ? "pushState" : "replaceState"](null, "", next);
+    setRoute(readRoute());
     window.scrollTo(0, 0);
   }
 
@@ -102,27 +123,29 @@ function App() {
 
   if (!state) return <main className="gate"><BookOpen /><h1>Review Desk</h1><p>{loadError || "Opening the workspace…"}</p>{loadError && <button className="button secondary" onClick={() => location.reload()}>Reload</button>}</main>;
 
-  const controls = <AccountControls user={state.user} busy={busy} onLogin={() => setDialog("login")} onLogout={logout} />;
+  const controls = <AccountControls user={state.user} busy={busy} onLogin={() => showForm("login")} onLogout={logout} />;
   const adminButton = state.user?.role === "admin" && <button className="button secondary compact admin-shortcut" type="button" onClick={() => navigate(route.id, true)}><Settings2 size={16} /><span>Admin</span></button>;
   const navBack = <button className="text-button" type="button" onClick={() => navigate(route.admin ? route.id : "")}><ArrowLeft size={16} /> {route.admin && route.id ? "Back to review" : "All reviews"}</button>;
+  const backLabel = route.id ? "Back to review" : "Back to reviews";
 
   return <>
-    {route.admin && state.user?.role === "admin" ? <Admin reviewId={route.id} onBack={() => navigate(route.id)} onInfo={onInfo} accountControls={controls} />
+    {route.form === "login" ? <main className="dashboard standalone-editor"><Login backLabel={backLabel} onDirty={onDirty}
+      onClose={() => showForm()} onLogin={async () => { await refresh(); showForm(undefined, true); }} /></main>
+      : (route.form === "new" || route.form === "import") && canEdit(state.user) ? <main className="dashboard standalone-editor"><CreateReview key={route.form}
+        importing={route.form === "import"} backLabel={backLabel} onDirty={onDirty} onClose={() => showForm()} onCreated={item => {
+          setState(current => current && ({ ...current, reviews: [item, ...current.reviews] }));
+          navigate(item.id, false, true);
+        }} /></main>
+      : route.admin && state.user?.role === "admin" ? <Admin reviewId={route.id} onBack={() => navigate(route.id)} onInfo={onInfo} accountControls={controls} onDirty={onDirty} />
       : route.id && opened?.info.id === route.id ? <Workspace key={opened.info.id + ":" + (state.user?.id ?? "guest")}
         initial={opened.review} initialRevision={opened.revision} initialInfo={opened.info} user={state.user}
         onInfo={onInfo} onReviews={() => navigate()} accountControls={<>{adminButton}{controls}</>}
-        onLogin={() => setDialog("login")} onDraftDirty={onDirty} />
+        onLogin={() => showForm("login")} onDraftDirty={onDirty} />
       : route.id ? <main className="gate"><BookOpen /><h1>{reviewError ? "Review unavailable" : "Opening review"}</h1>
         <p>{reviewError || "Loading the papers and review notes…"}</p><div className="header-actions">{navBack}{controls}</div></main>
       : <Dashboard state={state} controls={<>{adminButton}{controls}</>} onOpen={id => navigate(id)}
-        onCreate={() => setDialog("new")} onImport={() => setDialog("import")} />}
+        onCreate={() => showForm("new")} onImport={() => showForm("import")} />}
     {loadError && <p className="floating-error" role="alert">{loadError} <button className="text-button" onClick={() => setLoadError("")}>Dismiss</button></p>}
-    {dialog === "login" && <Login onClose={() => setDialog(undefined)} onLogin={async () => { await refresh(); setDialog(undefined); }} />}
-    {(dialog === "new" || dialog === "import") && <CreateReview importing={dialog === "import"} onClose={() => setDialog(undefined)} onCreated={item => {
-      setState(current => current && ({ ...current, reviews: [item, ...current.reviews] }));
-      setDialog(undefined);
-      navigate(item.id);
-    }} />}
   </>;
 }
 
@@ -154,9 +177,13 @@ function Dashboard({ state, controls, onOpen, onCreate, onImport }: { state: Sit
   </>;
 }
 
-function Login({ onClose, onLogin }: { onClose: () => void; onLogin: () => Promise<void> }) {
+function Login({ backLabel, onClose, onLogin, onDirty }: {
+  backLabel: string; onClose: () => void; onLogin: () => Promise<void>; onDirty: (dirty: boolean) => void;
+}) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  useReportDirty(dirty, onDirty);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
@@ -172,21 +199,25 @@ function Login({ onClose, onLogin }: { onClose: () => void; onLogin: () => Promi
       setBusy(false);
     }
   }
-  return <Modal title="Sign in" subtitle="Use the account your administrator created for you." onClose={() => { if (!busy) onClose(); }}>
-    <form className="dialog-form" onSubmit={submit}>
-      <div className="dialog-scroll form-content form-grid">
+  return <EditorPage title="Sign in" subtitle="Use the account your administrator created for you." backLabel={backLabel} busy={busy} onClose={onClose}>
+    <form className="card" onSubmit={submit} onChange={() => setDirty(true)}>
+      <fieldset className="paper-editor-fields form-content form-grid" disabled={busy}>
         <Field label="Username" wide><input required name="username" autoComplete="username" maxLength={40} /></Field>
         <Field label="Password" wide><input required name="password" type="password" autoComplete="current-password" maxLength={200} /></Field>
-      </div>
-      <footer className="dialog-footer">{error && <p className="form-error" role="alert">{error}</p>}<button className="button secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button><button className="button primary" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button></footer>
+      </fieldset>
+      <footer className="form-actions">{error && <p className="form-error" role="alert">{error}</p>}<button className="button secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button><button className="button primary" type="submit" disabled={busy}>{busy ? "Signing in…" : "Sign in"}</button></footer>
     </form>
-  </Modal>;
+  </EditorPage>;
 }
 
-function CreateReview({ importing, onClose, onCreated }: { importing: boolean; onClose: () => void; onCreated: (review: ReviewSummary) => void }) {
+function CreateReview({ importing, backLabel, onClose, onCreated, onDirty }: {
+  importing: boolean; backLabel: string; onClose: () => void; onCreated: (review: ReviewSummary) => void; onDirty: (dirty: boolean) => void;
+}) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [file, setFile] = useState<File>();
+  const [dirty, setDirty] = useState(false);
+  useReportDirty(dirty, onDirty);
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const fields = new FormData(event.currentTarget);
@@ -206,16 +237,18 @@ function CreateReview({ importing, onClose, onCreated }: { importing: boolean; o
       setError(errorMessage(error));
     } finally { setBusy(false); }
   }
-  return <Modal title={importing ? "Import a review" : "Create a review"} subtitle={importing ? "Open a Review Desk export or a JSON export from the original MAPO workspace." : "Give the project a title and a short description."} onClose={() => { if (!busy) onClose(); }}>
-    <form className="dialog-form" onSubmit={submit}>
-      <div className="dialog-scroll form-content form-grid">
+  return <EditorPage title={importing ? "Import a review" : "Create a review"}
+    subtitle={importing ? "Open a Review Desk export or a JSON export from the original MAPO workspace." : undefined}
+    backLabel={backLabel} busy={busy} dirty={dirty} onClose={onClose}>
+    <form className="card" onSubmit={submit} onChange={() => setDirty(true)}>
+      <fieldset className="paper-editor-fields form-content form-grid" disabled={busy}>
         <Field label={importing ? "Review title (optional)" : "Review title"} wide><input name="title" required={!importing} maxLength={120} placeholder="e.g. Trust in human–AI teams" /></Field>
-        {importing ? <Field label="Review JSON" wide help="JSON includes notes, claims, and drafts. Attach PDFs after importing."><input required type="file" accept="application/json,.json" onChange={event => setFile(event.target.files?.[0])} /></Field>
+        {importing ? <Field label="Review JSON" wide help="Attach PDFs and note files again after importing."><input required type="file" accept="application/json,.json" onChange={event => setFile(event.target.files?.[0])} /></Field>
           : <Field label="Description" wide><textarea name="description" rows={3} maxLength={500} placeholder="What question will this review answer?" /></Field>}
-      </div>
-      <footer className="dialog-footer">{error && <p className="form-error" role="alert">{error}</p>}<button className="button secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button><button className="button primary" type="submit" disabled={busy}>{busy ? "Saving…" : importing ? "Import review" : "Create review"}</button></footer>
+      </fieldset>
+      <footer className="form-actions">{error && <p className="form-error" role="alert">{error}</p>}<button className="button secondary" type="button" onClick={onClose} disabled={busy}>Cancel</button><button className="button primary" type="submit" disabled={busy}>{busy ? "Saving…" : importing ? "Import review" : "Create review"}</button></footer>
     </form>
-  </Modal>;
+  </EditorPage>;
 }
 
 const mount = document.getElementById("root");

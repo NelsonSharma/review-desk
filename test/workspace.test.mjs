@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { backup, DatabaseSync } from "node:sqlite";
@@ -20,18 +20,46 @@ test("BibTeX uses the pasted entry and resolves a stable key", () => {
 });
 
 test("import migrates a legacy MAPO review without losing fields or citations", () => {
-  const original = blankReview();
   const record = { ...newPaper(), title: "Original paper", tags: ["Baseline"], problem: "Old question", citeKey: "paper-1" };
   const { info, review } = parseImport({ papers: [record], profile: { name: "Approach", source: "Manuscript", problem: "Old approach" },
-    drafts: { ...original.drafts, related: "\\cite{paper-1}" }, claims: [] }, "Original review");
+    claims: [] }, "Original review");
   assert.equal(review.papers[0].values.problem, "Old question");
   assert.equal(review.profile.values.problem, "Old approach");
-  assert.equal(review.drafts.related, "\\cite{paper-1}");
+  assert.equal(review.papers[0].citeKey, "paper-1");
   assert.deepEqual(review.tags, ["Baseline"]);
   assert.deepEqual(parseImport(exportReview(info, review), ""), { info, review });
 });
 
-test("SQLite workspace serves papers, PDFs, and comments with server-side role checks", async t => {
+test("opening an old SQLite workspace migrates draft text and restores files from a backup", async t => {
+  const work = await mkdtemp(join(tmpdir(), "literature-desk-writing-"));
+  t.after(() => rm(work, { recursive: true, force: true }));
+  const source = join(work, "source");
+  const db = openStorage(source);
+  const review = { ...blankReview(), drafts: { related: "Existing draft\n", contribution: "Other draft\n" } };
+  db.exec("DROP TABLE note_attachments; DROP TABLE writing_documents; PRAGMA user_version = 1;");
+  db.prepare("INSERT INTO reviews (id, title, description, document, touched) VALUES (?, ?, ?, ?, ?)")
+    .run("old-review", "Old review", "", JSON.stringify(review), 0);
+  db.close();
+
+  const migrated = openStorage(source);
+  const path = join("writing", "old-review", "drafts");
+  const names = await readdir(join(source, path));
+  const related = names.find(name => name.startsWith("related."));
+  assert.equal(names.length, 2);
+  assert.match(related, /\.tex$/);
+  assert.equal(await readFile(join(source, path, related), "utf8"), review.drafts.related);
+  assert.equal(JSON.parse(migrated.prepare("SELECT document FROM reviews").get().document).drafts, undefined);
+
+  const target = join(work, "restored");
+  await mkdir(target);
+  await backup(migrated, join(target, "literature.sqlite3"));
+  migrated.close();
+  const restored = openStorage(target);
+  assert.equal(await readFile(join(target, path, related), "utf8"), review.drafts.related);
+  restored.close();
+});
+
+test("workspace serves papers, writing, attachments, and comments with server-side role checks", async t => {
   const work = await mkdtemp(join(tmpdir(), "literature-desk-test-"));
   await mkdir(join(work, "data"));
   const db = openStorage(join(work, "data"));
@@ -111,8 +139,7 @@ test("SQLite workspace serves papers, PDFs, and comments with server-side role c
   const content = reviewSchema.parse({ ...review, fields: [...review.fields, field], relations: [...review.relations, relation], tags: ["Trial"],
     papers: [paper], profile: { ...review.profile, values: { design: "Survey design" } },
     claims: [{ id: "scope", title: "Replicability", category: "Design", status: "Draft", statement: "Compare matched designs.",
-      evidence: [{ paperId: paper.id, role: "Closest comparator", note: "The paper compares similar study designs." }] }],
-    drafts: { ...review.drafts, related: "Prior evidence~\\cite{lee2025}." } });
+      evidence: [{ paperId: paper.id, role: "Closest comparator", note: "The paper compares similar study designs." }] }] });
   await reader(path, { method: "PUT", data: { review: content, revision: 0 }, status: 403 });
   await reviewer(path, { method: "PUT", data: { review: content, revision: 0 }, status: 403 });
   await editor(path, { method: "PUT", data: { review: content, revision: 0 } });
@@ -161,10 +188,72 @@ test("SQLite workspace serves papers, PDFs, and comments with server-side role c
   const duplicate = (await editor("/reviews/" + restored.id)).result;
   assert.equal(duplicate.info.public, false);
   assert.equal(duplicate.review.profile.values.design, "Survey design");
-  assert.match(duplicate.review.drafts.related, /lee2025/);
 
   await editor(path, { method: "PUT", data: { revision: 1, review: { ...content, papers: [], claims: [] } } });
   await visitor(pdfPath, { status: 404 });
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM comments").get().n, 0);
   assert.equal(db.prepare("SELECT COUNT(*) AS n FROM attachments").get().n, 0);
+
+  const draftsPath = path + "/writing/drafts";
+  const notesPath = path + "/writing/notes";
+  const startingDrafts = (await reader(draftsPath)).result.documents;
+  assert.deepEqual(new Set(startingDrafts.map(draft => draft.id)), new Set(["related", "contribution"]));
+  await reader(draftsPath, { method: "POST", data: { title: "Denied", content: "" }, status: 403 });
+  await editor(draftsPath, { method: "POST", data: { title: "", content: "" }, status: 400 });
+  const draft = (await editor(draftsPath, { method: "POST", data: { title: "Methods", content: "Draft text" }, status: 201 })).result.document;
+  const draftPath = draftsPath + "/" + draft.id;
+  const update = { title: "Study methods", content: "Revised draft", revision: draft.revision };
+  const savedDraft = (await editor(draftPath, { method: "PATCH", data: update })).result.document;
+  assert.equal(savedDraft.revision, draft.revision + 1);
+  await editor(draftPath, { method: "PATCH", data: update, status: 409 });
+  const draftFilesPath = join(work, "data", "writing", created.id, "drafts");
+  const draftFiles = (await readdir(draftFilesPath)).filter(name => name.startsWith(draft.id + "."));
+  assert.equal(draftFiles.length, 1);
+  assert.equal(await readFile(join(draftFilesPath, draftFiles[0]), "utf8"), update.content);
+  const draftDownload = await visitor(draftPath + "/download");
+  assert.equal(draftDownload.result, update.content);
+  assert.match(draftDownload.res.headers.get("content-disposition"), /Study methods\.tex/);
+  const draftThread = path + "/comments/draft/" + draft.id;
+  await editor(draftThread, { method: "POST", data: { body: "Review the methods draft." }, status: 201 });
+  await editor(draftPath, { method: "DELETE" });
+  await visitor(draftThread, { status: 404 });
+  assert.equal((await readdir(draftFilesPath)).some(name => name.startsWith(draft.id + ".")), false);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM comments").get().n, 0);
+
+  const noteContent = "# Notebook\n\n**Keep this**";
+  const note = (await editor(notesPath, { method: "POST", data: { title: "Notebook", content: noteContent }, status: 201 })).result.document;
+  const notePath = notesPath + "/" + note.id;
+  const noteAttachments = notePath + "/attachments";
+  const upload = new FormData();
+  upload.append("file", new File(["Attachment text"], "source.txt", { type: "text/plain" }));
+  const attached = (await editor(noteAttachments, { method: "POST", data: upload, status: 201 })).result.file;
+  const noteFilePath = attached.url.slice(4);
+  assert.equal((await reader(noteFilePath)).result, "Attachment text");
+  assert.equal((await visitor(notesPath)).result.documents[0].attachments[0].id, attached.id);
+  await owner(path + "/access", { method: "PATCH", data: { public: true, publicPdfs: false } });
+  assert.deepEqual((await visitor(notesPath)).result.documents[0].attachments, []);
+  await visitor(noteFilePath, { status: 404 });
+  const attachmentDownload = await reader(noteFilePath);
+  assert.match(attachmentDownload.res.headers.get("content-disposition"), /^attachment/);
+  assert.match(attachmentDownload.res.headers.get("content-type"), /^application\/octet-stream/);
+  await reader(noteFilePath, { method: "DELETE", status: 403 });
+  await editor(noteFilePath, { method: "DELETE" });
+  await reader(noteFilePath, { status: 404 });
+  const replacement = (await editor(noteAttachments, { method: "POST", data: upload, status: 201 })).result.file;
+
+  const written = { drafts: [], notes: [{ id: note.id, title: note.title, content: noteContent }] };
+  const importedWriting = (await editor("/reviews/import", {
+    method: "POST", status: 201, data: { data: exportReview(created, content, written) },
+  })).result.review;
+  const importedPath = "/reviews/" + importedWriting.id + "/writing";
+  assert.deepEqual((await reader(importedPath + "/drafts")).result.documents, []);
+  const importedNote = (await reader(importedPath + "/notes")).result.documents[0];
+  assert.equal(importedNote.id, note.id);
+  assert.equal(importedNote.content, noteContent);
+  assert.deepEqual(importedNote.attachments, []);
+
+  await editor(notePath, { method: "DELETE" });
+  await reader(replacement.url.slice(4), { status: 404 });
+  assert.deepEqual((await reader(notesPath)).result.documents, []);
+  assert.equal(db.prepare("SELECT COUNT(*) AS n FROM note_attachments").get().n, 0);
 });

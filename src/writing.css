@@ -1,0 +1,51 @@
+.writing-selection {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.writing-selection label, .writing-title span {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  flex: 0 0 auto;
+}
+.writing-selection select, .writing-title input {
+  min-width: 0;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--surf);
+  color: var(--text);
+  font-size: 13px;
+}
+.writing-selection select { width: min(100%, 380px); }
+.writing-title {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+}
+.writing-title input { width: 100%; }
+.writing-message { padding: 15px; font-size: 13px; color: var(--muted); }
+.writing-message .button { margin-top: 8px; }
+.writing-page .draft-editor, .writing-page .draft-preview { height: clamp(330px, 54vh, 610px); }
+.writing-page .draft-preview { overflow-wrap: anywhere; }
+.writing-page .note-attachments > p { font-size: 12px; color: var(--muted); }
+.note-attachments .attachment-row a { overflow-wrap: anywhere; }
+.note-attachments .attachment-form input { width: 100%; }
+.markdown-preview h1, .markdown-preview h2, .markdown-preview h3, .markdown-preview h4,
+.markdown-preview h5, .markdown-preview h6 { margin: 0 0 9px; line-height: 1.3; }
+.markdown-preview h1 { font-size: 28px; }
+.markdown-preview h2 { font-size: 23px; }
+.markdown-preview h3 { font-size: 19px; }
+.markdown-preview ul, .markdown-preview ol { padding-inline-start: 24px; margin: 0 0 12px; }
+.markdown-preview a { color: var(--indigo); text-decoration: underline; text-underline-offset: 2px; }
+.markdown-preview img { max-width: 100%; }
+.markdown-preview pre, .markdown-preview blockquote { margin: 0 0 12px; background: var(--lav); padding: 9px 12px; }
+.markdown-preview pre { overflow: auto; border-radius: 6px; }
+.markdown-preview blockquote { border-inline-start: 3px solid var(--accent); }
+.markdown-preview blockquote > :last-child { margin-bottom: 0; }
+.markdown-preview table { margin-block: 0 12px; border-collapse: collapse; }
+.markdown-preview th, .markdown-preview td { padding: 5px 8px; border: 1px solid var(--line); }

@@ -4,14 +4,17 @@ import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import { z, ZodError } from "zod";
-import { blankReview, canComment, canEdit, parseImport, reviewInfoSchema, reviewSchema, userRoles } from "../src/model.ts";
-import { transaction } from "./storage.mjs";
+import { blankReview, canComment, canEdit, parseImport, reviewInfoSchema, reviewSchema, userRoles, writingDocumentSchema } from "../src/model.ts";
+import { transaction, writingDirectory } from "./storage.mjs";
+import { createWritingStore } from "./writing.mjs";
 import { createBibtexLookup, createMetadataSearch } from "./metadata.mjs";
 import { correctPassword, digest, hashPassword, passwordRule, secretToken, sessionAge, sessionToken, userName, validCsrf } from "./security.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 export const pdfLimit = 25 * 1024 * 1024;
 const pdfUpload = multer({ limits: { files: 1, fileSize: pdfLimit, fields: 0, parts: 2, headerPairs: 30 } }).single("pdf");
+const noteUpload = multer({ limits: { files: 1, fileSize: pdfLimit, fields: 0, parts: 2, headerPairs: 30 } }).single("file");
+const updateWriting = writingDocumentSchema.extend({ revision: z.number().int().nonnegative() });
 const reviewWrite = z.object({ revision: z.number().int().nonnegative(), review: reviewSchema });
 const updateAccess = z.object({ public: z.boolean(), publicPdfs: z.boolean() });
 const loginInput = z.object({ username: userName, password: z.string().min(1).max(200) });
@@ -48,6 +51,7 @@ export function makeApp(db, options = {}) {
   const lookupUsername = db.prepare("SELECT * FROM users WHERE username = ?");
   const listPublic = db.prepare("SELECT id, title, description, public, public_pdfs FROM reviews WHERE public = 1 ORDER BY touched DESC");
   const listAll = db.prepare("SELECT id, title, description, public, public_pdfs FROM reviews ORDER BY touched DESC");
+  const writing = createWritingStore(db, writingDirectory(db), transaction);
   // Match comment threads and PDF attachments to an existing record before crossing into SQL.
   function readableReview(req) {
     const row = lookupReview.get(req.params.id);
@@ -177,10 +181,14 @@ export function makeApp(db, options = {}) {
     res.clearCookie("literature_desk", { httpOnly: true, sameSite: "lax", secure: req.secure || secureCookies, path: "/" }).json({ ok: true });
   });
 
-  function createReview(info, review, res) {
+  function createReview(info, review, res, documents) {
     const id = randomUUID();
-    db.prepare("INSERT INTO reviews(id,title,description,document,touched) VALUES (?,?,?,?,?)")
-      .run(id, info.title, info.description, JSON.stringify(review), Date.now());
+    const now = Date.now();
+    writing.change(files => {
+      db.prepare("INSERT INTO reviews(id,title,description,document,touched) VALUES (?,?,?,?,?)")
+        .run(id, info.title, info.description, JSON.stringify(review), now);
+      writing.seed(files, id, documents, now);
+    });
     res.status(201).json({ review: summary(lookupReview.get(id)) });
   }
   api.post("/reviews", editor, smallJson, (req, res) => createReview(reviewInfoSchema.parse(req.body), blankReview(), res));
@@ -191,7 +199,7 @@ export function makeApp(db, options = {}) {
     catch (error) {
       problem(400, error instanceof ZodError ? (error.issues[0]?.message ?? "Check the exported review.") : error.message);
     }
-    createReview(imported.info, imported.review, res);
+    createReview(imported.info, imported.review, res, imported.writing);
   });
   api.get("/reviews/:id", (req, res) => {
     const row = readableReview(req);
@@ -286,6 +294,114 @@ export function makeApp(db, options = {}) {
     res.json({ ok: true });
   });
 
+  const writingPath = "/reviews/:id/writing/:kind";
+  const noteFilesPath = "/reviews/:id/writing/notes/:document/attachments";
+  const listNoteFiles = db.prepare(`SELECT id, name, size, created FROM note_attachments
+    WHERE review_id = ? AND document_id = ? ORDER BY created DESC, id`);
+  function writingKind(req) {
+    const kind = req.params.kind;
+    if (kind !== "drafts" && kind !== "notes") problem(404, "Writing section not found.");
+    return kind;
+  }
+  function writingDocument(req, review, kind) {
+    const row = writing.find(review.id, kind, req.params.document);
+    if (!row) problem(404, kind === "drafts" ? "Draft not found." : "Note not found.");
+    return row;
+  }
+  function noteFileEntry(reviewId, documentId, file) {
+    const url = "/api/reviews/" + encodeURIComponent(reviewId) + "/writing/notes/" + encodeURIComponent(documentId) + "/attachments/" + file.id;
+    return { id: file.id, name: file.name, size: file.size, createdAt: file.created, url };
+  }
+  function writingEntry(row, canDownloadAttachments) {
+    const { id, title, revision } = row;
+    const attachments = row.kind === "notes" && canDownloadAttachments ?
+      listNoteFiles.all(row.review_id, id).map(file => noteFileEntry(row.review_id, id, file)) : [];
+    return { id, title, content: writing.content(row), revision, updatedAt: row.updated, attachments };
+  }
+  api.get(writingPath, (req, res) => {
+    const review = readableReview(req);
+    const documents = writing.list(review.id, writingKind(req)).map(row => writingEntry(row, req.user || review.public_pdfs));
+    res.json({ documents });
+  });
+  api.post(writingPath, editor, json, (req, res) => {
+    const review = readableReview(req);
+    const kind = writingKind(req);
+    const input = writingDocumentSchema.parse(req.body);
+    const row = writing.change(files => writing.add(files, review.id, kind, input));
+    res.status(201).json({ document: writingEntry(row, true) });
+  });
+  api.patch(writingPath + "/:document", editor, json, (req, res) => {
+    const review = readableReview(req);
+    const kind = writingKind(req);
+    const input = updateWriting.parse(req.body);
+    const row = writing.change(files => {
+      const current = writingDocument(req, review, kind);
+      const saved = writing.save(files, current, input);
+      if (!saved) problem(409, "This document changed in another session. Reload to get the latest version.");
+      return saved;
+    });
+    res.json({ document: writingEntry(row, true) });
+  });
+  api.delete(writingPath + "/:document", editor, (req, res) => {
+    const review = readableReview(req);
+    const kind = writingKind(req);
+    writing.change(files => writing.deleteDocument(files, writingDocument(req, review, kind)));
+    res.json({ ok: true });
+  });
+  api.get(writingPath + "/:document/download", (req, res) => {
+    const review = readableReview(req);
+    const kind = writingKind(req);
+    const row = writingDocument(req, review, kind);
+    const extension = kind === "drafts" ? ".tex" : ".md";
+    const name = cleanUploadName(row.title) || (kind === "drafts" ? "draft" : "note");
+    res.attachment(name + extension).type("text/plain").send(writing.content(row));
+  });
+
+  function cleanUploadName(name) {
+    return basename(name.replaceAll("\\", "/")).replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 190);
+  }
+  function uploadNoteFile(req, res, next) {
+    writingDocument(req, readableReview(req), "notes");
+    if (uploads >= 2) return next(new HttpError(429, "Uploads are busy. Try again shortly."));
+    uploads += 1;
+    res.once("close", () => { uploads -= 1; });
+    noteUpload(req, res, error => {
+      if (error instanceof multer.MulterError) {
+        if (error.code === "LIMIT_FILE_SIZE") return next(new HttpError(413, "Attachments can be up to 25 MiB."));
+        return next(new HttpError(400, "Upload one attachment at a time."));
+      }
+      next(error);
+    });
+  }
+  api.post(noteFilesPath, editor, uploadNoteFile, (req, res) => {
+    if (!canEdit(sessionByHash.get(digest(sessionToken(req)), Date.now()))) problem(403, "An editor account is required.");
+    const review = readableReview(req);
+    if (!req.file) problem(400, "Choose an attachment to upload.");
+    const file = { id: randomUUID(), name: cleanUploadName(req.file.originalname) || "attachment", size: req.file.size, created: Date.now() };
+    const row = transaction(db, () => {
+      const note = writingDocument(req, review, "notes");
+      db.prepare("INSERT INTO note_attachments (review_id, document_id, id, name, size, content, created) VALUES (?,?,?,?,?,?,?)")
+        .run(review.id, note.id, file.id, file.name, file.size, req.file.buffer, file.created);
+      return note;
+    });
+    res.status(201).json({ file: noteFileEntry(review.id, row.id, file) });
+  });
+  api.get(noteFilesPath + "/:attachment", (req, res) => {
+    const review = readableReview(req);
+    if (!req.user && !review.public_pdfs) problem(404, "Attachment not found.");
+    const file = db.prepare("SELECT name, content FROM note_attachments WHERE review_id = ? AND document_id = ? AND id = ?")
+      .get(review.id, req.params.document, req.params.attachment);
+    if (!file) problem(404, "Attachment not found.");
+    res.attachment(file.name).type("application/octet-stream").send(Buffer.from(file.content));
+  });
+  api.delete(noteFilesPath + "/:attachment", editor, (req, res) => {
+    const review = readableReview(req);
+    const result = db.prepare("DELETE FROM note_attachments WHERE review_id = ? AND document_id = ? AND id = ?")
+      .run(review.id, req.params.document, req.params.attachment);
+    if (!result.changes) problem(404, "Attachment not found.");
+    res.json({ ok: true });
+  });
+
   const commentPath = "/reviews/:id/comments/:kind/:target";
   function commentTarget(req) {
     const row = readableReview(req);
@@ -293,7 +409,7 @@ export function makeApp(db, options = {}) {
     const document = JSON.parse(row.document);
     const found = (kind === "paper" && document.papers.some(paper => paper.id === target)) ||
       (kind === "claim" && document.claims.some(claim => claim.id === target)) ||
-      (kind === "draft" && ["related", "contribution"].includes(target));
+      (kind === "draft" && writing.find(row.id, "drafts", target));
     if (!found) problem(404, "Discussion not found.");
     return row.id;
   }
@@ -308,10 +424,13 @@ export function makeApp(db, options = {}) {
     res.json({ comments: items.map(item => commentDto(item, req.user)) });
   });
   api.post(commentPath, commenter, smallJson, (req, res) => {
-    const review = commentTarget(req);
-    const { body } = commentInput.parse(req.body);
-    const item = { id: randomUUID(), user_id: req.user.id, username: req.user.username, body, created: Date.now() };
-    db.prepare("INSERT INTO comments VALUES (?,?,?,?,?,?,?)").run(item.id, review, req.params.kind, req.params.target, item.user_id, body, item.created);
+    const item = transaction(db, () => {
+      const review = commentTarget(req);
+      const { body } = commentInput.parse(req.body);
+      const comment = { id: randomUUID(), user_id: req.user.id, username: req.user.username, body, created: Date.now() };
+      db.prepare("INSERT INTO comments VALUES (?,?,?,?,?,?,?)").run(comment.id, review, req.params.kind, req.params.target, comment.user_id, body, comment.created);
+      return comment;
+    });
     res.status(201).json({ comment: commentDto(item, req.user) });
   });
   api.delete(commentPath + "/:comment", commenter, (req, res) => {

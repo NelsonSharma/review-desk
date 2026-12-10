@@ -1,9 +1,15 @@
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { migrateWriting, restoreWritingFiles } from "./writing.mjs";
 
 export function dataDirectory(custom = process.env.LITERATURE_DATA_DIR || "data") {
   return resolve(custom);
+}
+
+export function writingDirectory(db) {
+  const databaseFile = db.location();
+  return join(databaseFile ? dirname(databaseFile) : dataDirectory(), "writing");
 }
 
 export function openStorage(directory = dataDirectory()) {
@@ -11,9 +17,13 @@ export function openStorage(directory = dataDirectory()) {
   const db = new DatabaseSync(resolve(directory, "literature.sqlite3"), { timeout: 5000 });
   db.exec("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;");
   const existing = db.prepare("PRAGMA user_version").get().user_version;
+  if (existing > 2) {
+    db.close();
+    throw new Error("This database needs a newer version of Review Desk.");
+  }
   if (existing === 0) {
     transaction(db, () => {
-      if (db.prepare("PRAGMA user_version").get().user_version === 1) return;
+      if (db.prepare("PRAGMA user_version").get().user_version !== 0) return;
       db.exec(`
         CREATE TABLE users (
           id INTEGER PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE, password_hash TEXT NOT NULL,
@@ -49,9 +59,20 @@ export function openStorage(directory = dataDirectory()) {
         PRAGMA user_version = 1;
       `);
     });
-  } else if (existing !== 1) {
+  }
+  try {
+    transaction(db, () => {
+      if (db.prepare("PRAGMA user_version").get().user_version === 1) {
+        migrateWriting(db);
+        db.exec("PRAGMA user_version = 2;");
+      }
+      const folder = writingDirectory(db);
+      mkdirSync(folder, { recursive: true, mode: 0o700 });
+      restoreWritingFiles(db, folder);
+    });
+  } catch (error) {
     db.close();
-    throw new Error("This database needs a newer version of Review Desk.");
+    throw error;
   }
   return db;
 }

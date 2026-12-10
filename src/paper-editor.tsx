@@ -1,12 +1,12 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { ArrowLeft, Check, Plus, Trash2 } from "lucide-react";
+import { useState, type FormEvent } from "react";
+import { Check, Plus, Trash2 } from "lucide-react";
 import { labelKey, newId, newPaper, paperSchema, type Field as ReviewField, type Paper, type Relation } from "./model";
-import { Field, ErrorNotice } from "./review-ui";
+import { EditorPage, Field, ErrorNotice, useReportDirty } from "./review-ui";
 import { MetadataSearch } from "./metadata-search";
 import { normalizeDoi } from "./metadata";
 
-export function PaperEditor({ paper, fields, relations, savedTags, usedCitationKeys, onClose, onSave, onDelete, onDirty }: {
-  paper?: Paper; fields: ReviewField[]; relations: Relation[]; savedTags: string[]; usedCitationKeys: string[]; onClose: () => void; onSave: (paper: Paper, addedFields: ReviewField[]) => Promise<string>; onDelete: (id: string) => Promise<string>; onDirty: (dirty: boolean) => void;
+export function PaperEditor({ paper, fields, relations, savedTags, usedCitationKeys, backLabel, onClose, onSave, onDelete, onDirty }: {
+  paper?: Paper; fields: ReviewField[]; relations: Relation[]; savedTags: string[]; usedCitationKeys: string[]; backLabel: string; onClose: () => void; onSave: (paper: Paper, addedFields: ReviewField[]) => Promise<string>; onDelete: (id: string) => Promise<string>; onDirty: (dirty: boolean) => void;
 }) {
   const [initial] = useState(() => paper ?? newPaper());
   const [draft, setDraft] = useState(initial);
@@ -19,8 +19,7 @@ export function PaperEditor({ paper, fields, relations, savedTags, usedCitationK
   const [saving, setSaving] = useState(false);
   const [deletePrompt, setDeletePrompt] = useState(false);
   const dirty = JSON.stringify(draft) !== JSON.stringify(initial) || !!tagName.trim() || !!fieldLabel.trim() || addedFields.length > 0;
-  useEffect(() => { onDirty(dirty); return () => onDirty(false); }, [dirty, onDirty]);
-  useEffect(() => { document.getElementById("paper-editor-title")?.focus(); }, []);
+  useReportDirty(dirty, onDirty);
   function addField() {
     const label = fieldLabel.trim();
     if (!label) return;
@@ -54,12 +53,8 @@ export function PaperEditor({ paper, fields, relations, savedTags, usedCitationK
     setError(await onDelete(paper.id));
     setSaving(false);
   }
-  return <section className="paper-editor" aria-labelledby="paper-editor-title">
-    <header className="paper-editor-heading"><div><button type="button" className="text-button" disabled={saving} onClick={onClose}><ArrowLeft size={16} /> Back to library</button>
-      <h1 id="paper-editor-title" tabIndex={-1}>{paper ? "Edit paper" : "Add a paper"}</h1>
-      <p>Find the source, review its details, and add your research notes.</p></div>
-      <span className="membership-label">{dirty ? "Unsaved changes" : "Not changed"}</span>
-    </header>
+  return <EditorPage title={paper ? "Edit paper" : "Add a paper"} subtitle="Find the source, review its details, and add your research notes."
+    backLabel={backLabel} busy={saving} dirty={dirty} onClose={onClose}>
     <fieldset className="metadata-lock" disabled={saving}><MetadataSearch draft={draft} editing={!!paper} usedCitationKeys={usedCitationKeys} onApply={value => { setDraft(value); setError(""); }} /></fieldset>
     <form className="paper-editor-form card" onSubmit={save}>
       <fieldset className="paper-editor-fields" disabled={saving}>
@@ -92,12 +87,12 @@ export function PaperEditor({ paper, fields, relations, savedTags, usedCitationK
         {deletePrompt && <div className="delete-prompt"><strong>Delete this paper?</strong><p>Its attachments, comments, and links from claims will also be removed.</p><button className="button danger compact" type="button" disabled={saving} onClick={remove}>Delete paper</button><button type="button" className="button secondary compact" onClick={() => setDeletePrompt(false)}>Keep paper</button></div>}
       </div>
       </fieldset>
-      <footer className="dialog-footer paper-editor-footer">
+      <footer className="form-actions paper-editor-footer">
         <ErrorNotice message={error} />
         {paper && <button type="button" className="icon-button delete-action" aria-label="Delete paper" title="Delete paper" onClick={() => setDeletePrompt(true)} disabled={saving}><Trash2 size={17} /></button>}
         <button type="button" className="button secondary" onClick={onClose} disabled={saving}>Cancel</button>
         <button type="submit" className="button primary" disabled={saving}>{saving ? "Saving…" : "Save paper"}</button>
       </footer>
     </form>
-  </section>;
+  </EditorPage>;
 }

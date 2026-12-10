@@ -1,6 +1,6 @@
 # Review Desk
 
-Review Desk is a self-hosted literature review workspace. Collect papers and PDFs, compare methods against your own approach, link evidence to positioning claims, and draft related work in LaTeX. Each review has its own tags, relation categories, and fields. Review Desk runs on Node.js and stores its data in a single local SQLite database.
+Review Desk is a self-hosted literature review workspace. Collect papers and PDFs, compare methods against your proposal, link evidence to positioning claims, write LaTeX drafts, and keep Markdown notes. Each review has its own tags, relation categories, and fields. Review Desk runs on Node.js and stores its data locally.
 
 ## Quick start
 
@@ -48,17 +48,18 @@ The dependency install includes esbuild's platform binary. The browser build use
 
 1. **Collect** papers in the library. Enter metadata manually, add tags and a relation, and attach PDFs up to 25 MiB each. Paste a BibTeX entry or generate one from the paper details.
 2. **Customize** your review in **Review settings**. Create and rename tags or relations. Choose which fields appear on papers, on the reference profile, or on both.
-3. **Compare** up to six selected papers alongside your reference profile. Export the table as CSV.
-4. **Position** your contribution with categorized claims. Link papers to each claim and record what they support or qualify.
-5. **Write** related-work and contribution drafts with in-app LaTeX preview, citation insertion, and LaTeX and BibTeX exports.
+3. **Compare** up to six selected papers alongside your reference profile. Edit the profile on its own page and export the table as CSV.
+4. **Position** your contribution with categorized claims. Use the claim editor to link papers and record what they support or qualify.
+5. **Write** in a single LaTeX editor with preview, citation insertion, and LaTeX and BibTeX exports. Add, switch between, and remove named drafts.
+6. **Take notes** in Markdown with a rendered preview. Save a note to add attachments, and remove notes and individual attachments as needed.
 
-The theme selector has two light and two dark themes. The comparison table scrolls horizontally on smaller screens.
+The theme selector has five light and five dark themes. The comparison table keeps row labels visible when you scroll horizontally.
 
 ## Accounts and visibility
 
 The owner creates accounts in **Admin → Accounts**. Editors can update reviews, attach PDFs, and comment. Commenters can read and comment. Viewers can read. Every active account can read private reviews.
 
-New reviews start private. **Admin → Review access** lets you enable signed-out viewing for a particular review. Public viewing includes paper notes, claims, drafts, and comments. The separate PDF option controls downloads by signed-out visitors. This setting applies to your app. GitHub repository visibility controls who can see the source code.
+New reviews start private. **Admin → Review access** lets you enable signed-out viewing for a particular review. Public viewing includes paper notes, claims, drafts, Markdown notes, and comments. The separate attachment option controls whether signed-out visitors can download paper PDFs and note attachments. This setting applies to your app. GitHub repository visibility controls who can see the source code.
 
 ## Serve over HTTPS with Nginx
 
@@ -72,15 +73,15 @@ Add [the sample location block](deploy/nginx-location.conf) to your existing HTT
 
 ## Storage, backup, and migration
 
-The app creates `data/literature.sqlite3` on first use. It holds reviews, drafts, accounts, comments, and PDF attachments. To keep runtime data outside the repository, set `LITERATURE_DATA_DIR` to an absolute path and use that setting for the server, owner account commands, and backups.
+The app creates `data/literature.sqlite3` on first use. It holds reviews, accounts, comments, attachments, and recovery copies of draft and note files. The app manages `.tex` draft files and `.md` note files under `data/writing/`. To keep runtime data outside the repository, set `LITERATURE_DATA_DIR` to an absolute path and use that setting for the server, owner account commands, and backups.
 
 ```sh
 npm run backup -- /path/to/backups/review-desk.sqlite3
 ```
 
-The destination must be a new file. To restore it, stop Review Desk, preserve a copy of the current data directory, and put the backup in a fresh data directory as `literature.sqlite3`. Point `LITERATURE_DATA_DIR` at that directory before restarting.
+The destination must be a new file. To restore it, stop Review Desk, preserve a copy of the current data directory, and put the backup in a fresh data directory as `literature.sqlite3`. Point `LITERATURE_DATA_DIR` at that directory before restarting. Review Desk recreates the draft and note files from the database.
 
-**Paper library → Export → Review and drafts (.json)** exports a single review for import into another installation. To move the original MAPO review, use its **Full review (.json)** export, then select **Import review** in Review Desk. Use a SQLite backup to migrate PDFs, comments, and accounts along with the reviews.
+The JSON option under **Paper library → Export** exports a single review with its draft and note text for import into another installation. To move the original MAPO review, use its **Full review (.json)** export, then select **Import review** in Review Desk. Use a SQLite backup to migrate attachments, comments, and accounts along with the reviews.
 
 ## Development
 
@@ -103,7 +104,7 @@ npm run build
 
 ## Paper editor and metadata lookup
 
-**Add paper** and **Edit paper** open a full-page editor; paper links still open a quick-view panel. Library filters and selection stay in place when returning from the editor. Unsaved paper changes are protected when navigating away.
+**Add paper** and **Edit paper** open a full-page editor. Paper links open the full paper details, including attachments and comments. Library filters and selection stay in place when returning from the editor. Unsaved paper changes are protected when navigating away.
 
 In **Find paper metadata**, enter a rough title, DOI, or DOI link, select **Crossref**, **arXiv**, or both, and click **Find paper**. There are no automatic searches. Results identify their sources and link to the original record. Select **Review metadata**, choose the fields to fill, then save the paper. Title, authors, year, venue, DOI, and source URL can be filled; missing metadata never clears a field. Existing values are unchecked by default when editing. Notes, custom fields, and tags stay unchanged. Selecting a result with a DOI also requests its BibTeX entry from Crossref. The preview offers the entry and its citation key together; empty citation fields are selected by default, while replacing an existing entry or key requires selecting the replacement. Duplicate keys are adjusted in both the entry and the citation key. If the result has no DOI or Crossref cannot supply a valid entry, other metadata remains usable and you can paste BibTeX manually. No fallback entry is generated. BibTeX takes precedence when exporting the bibliography. Custom review fields can also be added in the editor.
 
